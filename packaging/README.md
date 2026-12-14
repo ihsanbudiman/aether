@@ -28,11 +28,11 @@ rune-run" below).
 
 ## 1. Verify the download (recommended)
 
-Next to the archive (`rune-api-client-<version>-linux-x86_64.tar.xz`)
+Next to the archive (`Aether-<version>-linux-x86_64.tar.xz`)
 there is a matching `<archive>.sha256` file. In that directory run:
 
 ```sh
-sha256sum -c rune-api-client-<version>-linux-x86_64.tar.xz.sha256
+sha256sum -c Aether-<version>-linux-x86_64.tar.xz.sha256
 ```
 
 It must report `OK`. (`SHA256SUMS` inside the archive covers the
@@ -40,8 +40,10 @@ individual files after extraction; it cannot cover the archive itself.)
 
 ## 2. Install
 
+Replace `<version>` with the release number. The folder inside the archive keeps its original name for older updaters.
+
 ```sh
-tar -xJf rune-api-client-<version>-linux-x86_64.tar.xz
+tar -xJf Aether-<version>-linux-x86_64.tar.xz
 cd rune-api-client-<version>-linux-x86_64
 ./install.sh
 ```

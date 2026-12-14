@@ -10,10 +10,10 @@ trap 'rm -rf -- "$tmp"' EXIT
 printf '%s\n' "${AETHER_RELEASE_KEY:?missing release signing key}" > "$tmp/key"
 unset AETHER_RELEASE_KEY
 for platform in linux-x86_64 macos-arm64 windows-x86_64; do
-    archive="rune-api-client-$version-$platform.zip"
+    archive="Aether-$version-$platform.zip"
     prefix="$platform "
     if [[ "$platform" == linux-x86_64 ]]; then
-        archive="rune-api-client-$version-$platform.tar.xz"
+        archive="Aether-$version-$platform.tar.xz"
         prefix=""
     fi
     hash=$(sha256sum "$dist/$archive" | cut -d' ' -f1)

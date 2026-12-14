@@ -256,9 +256,8 @@ impl Updater {
         let running = self.running.ok_or(CHANGED)?;
         let response = client
             .get(format!(
-                "{RELEASES}/download/v{}/{}.{EXTENSION}",
-                release.version,
-                release.package()
+                "{RELEASES}/download/v{}/Aether-{}-{PLATFORM}.{EXTENSION}",
+                release.version, release.version
             ))
             .send()
             .and_then(|r| r.error_for_status())
@@ -356,6 +355,7 @@ impl Release {
         self.version > Version::parse(current).unwrap()
     }
 
+    // Older clients extract these exact paths from the same signed archive.
     fn package(&self) -> String {
         format!("rune-api-client-{}-{PLATFORM}", self.version)
     }

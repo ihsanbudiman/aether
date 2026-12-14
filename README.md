@@ -11,26 +11,33 @@ Aether keeps your workspaces on your computer. You don't need an account.
 ## Install Aether
 
 Find your platform on [GitHub Releases](https://github.com/ihsanbudiman/aether/releases/latest).
-Download the archive and its matching `.sha256` file. Verify the checksum before you extract the archive.
-If the release has no archive for your platform, [run from source](#run-from-source).
+Choose the file that starts with `Aether-<version>-` and ends with the suffix below.
+Verify the download against its matching `.sha256` file before installation.
 
-| Platform | Archive suffix | After extraction |
+| Platform | File suffix | Installation |
 | --- | --- | --- |
-| Linux x86_64 | `linux-x86_64.tar.xz` | Run `./install.sh`, then open **Aether API Client** or run `rune-api-client`. |
-| macOS on Apple silicon | `macos-arm64.zip` | Move `Aether API Client.app` to Applications. The app has an ad hoc signature, not Apple notarization. |
-| Windows x64 | `windows-x86_64.zip` | Run `Aether API Client.exe`. The executable has no publisher signature. |
+| macOS on Apple silicon | `macos-arm64.dmg` | Open the disk image. Drag **Aether API Client** to **Applications**, then eject the disk image. |
+| Windows x64 | `windows-x86_64-setup.exe` | Run Setup. Open **Aether API Client** from the Start menu. |
+| Debian or Ubuntu amd64 | `linux-x86_64.deb` | Install the local file with your package manager. |
+| Linux x86_64, user account only | `linux-x86_64.tar.xz` | Extract the archive and run `./install.sh`. |
 
-Each archive includes the [`rune-run` CLI](#command-line-runner).
+Apple has not notarized the Mac app. It has an ad hoc signature. The Windows downloads have no publisher signature.
+The macOS and Windows ZIPs contain the app and the [`rune-run` CLI](#command-line-runner).
+The DMG contains only the app. Windows Setup and both Linux downloads include the CLI.
+Older releases such as 0.1.1 have archives only. Extract the ZIP and move the app to Applications on macOS, or run `Aether API Client.exe` on Windows.
 
 ### Install and update on Linux
 
 Check the [Linux dependencies](packaging/DEPENDENCIES.md) and [archive verification steps](packaging/README.md#1-verify-the-download-recommended).
-The desktop app needs Wayland or X11 and libxkbcommon. The installer does not need `sudo`.
+The desktop app needs Wayland or X11 and libxkbcommon. The archive installer does not need `sudo`.
+For a system installation, use `sudo apt install ./Aether-<version>-linux-x86_64.deb` with the actual filename.
+To upgrade, install the newer DEB the same way. To uninstall, run `sudo apt remove aether-api-client`.
+Choose one installation method to avoid duplicate launchers.
 
 ### Automatic updates
 
 Open **Settings → Updates** to see the running version, check for updates or open the release notes.
-New packaged installations check GitHub Releases at startup and every 24 hours.
+The Mac app, Windows app and Linux `install.sh` installation check GitHub Releases at startup and every 24 hours.
 Turn off **Automatic updates** to stop background checks. Choose **Check and update now** for a single check.
 
 Aether downloads only newer stable releases and verifies the signed update metadata and archive checksum.
@@ -40,7 +47,7 @@ Save your work and finish running requests before you restart. Aether never forc
 On Linux, the installer preserves your existing choice. Use `./install.sh --auto-update` to enable automatic updates again.
 Linux updates the desktop and CLI together. On macOS and Windows, automatic updates replace only the desktop app.
 Keep the original app name in a writable folder. On macOS, move the app to Applications before use.
-Source builds only check on request. The CLI never checks.
+DEB installations and source builds only check on request. The CLI never checks.
 
 ## Run from source
 
@@ -324,10 +331,11 @@ See [AGENTS.md](AGENTS.md) for focused test commands and a map of the source. To
 cargo build --release --locked --bin desktop --bin rune-run
 python3 scripts/check-runner.py
 RUNE_TEST_BIN=target/release/desktop scripts/live-rest.sh
-scripts/package-linux.sh
+BUILD_DEB=1 scripts/package-linux.sh
 ```
 
-The archive and checksum are written to `target/dist/`. See [installation instructions](packaging/README.md).
+Install `dpkg-dev` and `desktop-file-utils` for the DEB. Omit `BUILD_DEB=1` for the archive only.
+The script writes downloads and checksums to `target/dist/`. See [installation instructions](packaging/README.md).
 
 The [design review](docs/design-review/README.md) shows earlier versions of the interface, not the current theme.
 
@@ -337,7 +345,8 @@ The [Doop prototype](https://doop.design/c/OZpna2KnSC/proto) is preserved separa
 
 [CI](https://github.com/ihsanbudiman/aether/actions/workflows/ci.yml) runs
 on pull requests and pushes to `main`. The [release workflow](.github/workflows/release.yml)
-also runs CI on the tagged commit. Only stable tags matching the desktop
+also runs CI on the tagged commit. Use **Run workflow** in CI to download test packages without publishing.
+Only stable tags matching the desktop
 package version can publish. For example, the next patch can use the following steps.
 
 1. Change `version` in `desktop/Cargo.toml` to `0.1.2`. Run
@@ -346,8 +355,9 @@ package version can publish. For example, the next patch can use the following s
 2. Push the tested commit to `main`, then run `git tag v0.1.2` and
    `git push origin v0.1.2` on that commit.
 3. Follow the [release run](https://github.com/ihsanbudiman/aether/actions/workflows/release.yml).
-   GitHub checks the Linux archive and the macOS and Windows ZIP files.
-   After all checks pass, it publishes the archives, checksums and signed update metadata for all three platforms.
+   CI checks the DMG, Windows installer, DEB and all three archives.
+   After all checks pass, GitHub publishes the downloads, checksums and signed update metadata.
+   The `rune-api-client` copies let clients through 0.1.1 download the same signed archives.
    Never move a published tag.
 
 The signing step requires the Ed25519 PEM private key in the repository

@@ -32,12 +32,16 @@ The workspace snapshot stores tab restore, editor text, collection spacing, new 
 Older snapshots use the original defaults. Theme and automatic updates stay independent of workspace selection.
 The Settings test uses Rune at 760 × 540. Green indicates a staged update ready to restart. Gold indicates a newer release without a staged restart. The transport test checks that a short preview does not truncate a file download.
 
+CI checks the installers and archives on their target systems. The release job checks all six file names and SHA-256 digests.
+It also copies each archive to the `rune-api-client` filename that versions through 0.1.1 request.
+Both names use identical bytes and the original internal folder. New clients download the `Aether` archive, never the installer.
 The release workflow signs one manifest per archive. Linux keeps the original `version sha256` message.
 Native ZIPs use `platform version sha256` to prevent substitution. GitHub API metadata can show a version but cannot authorize installation.
 The macOS updater verifies the extracted app with codesign and swaps bundles on the same volume.
 On Windows, the new executable waits for the old process to release the installation lock before it replaces the old file. If another process keeps the executable open throughout the retry window, the helper records the failure in the lock file for the next launch.
 New native installations use the absence of `automatic-updates-disabled` in the app data directory to enable checks.
-Linux continues to use the installation's `automatic` marker. The CLI and source builds never start a background check.
+Linux archive installations use the `automatic` marker. DEB installations use the system package manager instead.
+The CLI, DEB and source builds never start a background check.
 
 ## Rendering and storage
 
@@ -59,9 +63,17 @@ Workspace changes keep the editor behind a progress panel while a worker flushes
 
 ## Repeat the checks
 
-For a native ZIP, first run `cargo build --release --locked --bin desktop --bin rune-run` on the target system.
-Then run `python3 scripts/package-native.py macos-arm64` on Apple silicon or `python scripts/package-native.py windows-x86_64` on Windows x64 with MSVC.
-The script checks the extracted CLI against a loopback server and verifies the Mac app signature. It writes the ZIP and SHA-256 file to `target/dist/`.
+Run `cargo build --release --locked --bin desktop --bin rune-run` on the target system.
+Use the packaging tools from [CI](../.github/workflows/ci.yml). The default output directory is `target/dist/`.
+
+- Apple silicon: Install `dmgbuild==1.6.2` in a Python virtual environment. Run `python3 scripts/package-native.py macos-arm64`.
+  The script checks the app signature in the ZIP and mounted DMG. It also checks the Finder layout and Applications link.
+- Windows x64 with MSVC: Install Inno Setup 6 and Pillow. Run `python scripts/package-native.py windows-x86_64`.
+  CI runs `scripts/check-setup.ps1` on a clean runner to check the installed files, shortcut and uninstall.
+- Linux amd64: Install dpkg-dev, desktop-file-utils and xz-utils. Run `BUILD_DEB=1 scripts/package-linux.sh` and `scripts/check-package.sh <version>`.
+  The DEB check compares the extracted files with the staged payload. The archive check installs in a temporary prefix.
+
+All three jobs test the extracted CLI against a loopback server. On Linux, `python3 scripts/check-release.py` tests release preparation and signing with synthetic files and a temporary key.
 
 The Windows build does not include a native keyring, file picker or OAuth browser launcher. Use session secrets, enter paths where available and copy the sign-in URL.
 

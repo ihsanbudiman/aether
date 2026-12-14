@@ -35,14 +35,15 @@
 #                               (default: "rune-run" next to $1;
 #                               "none" = pack desktop-only on purpose)
 #   OUT_DIR                     output directory when $2 is omitted
+#   BUILD_DEB=1                 also build and verify a system package (dpkg-dev)
 #   SOURCE_DATE_EPOCH           if set, tar entry timestamps use it
 #   RUNE_PACKAGE_ALLOW_ANY_ARCH=1  allow packaging on a non-x86_64 host
 #                               (the archive is still named x86_64, so
 #                               only use this if $1 really is x86_64)
 #
 # Output (in OUTPUT-DIR):
-#   rune-api-client-<version>-linux-x86_64.tar.xz   (or .tar.gz)
-#   rune-api-client-<version>-linux-x86_64.tar.xz.sha256
+#   Aether-<version>-linux-x86_64.tar.xz   (or .tar.gz)
+#   Aether-<version>-linux-x86_64.tar.xz.sha256
 #
 # The archive contains the desktop binary (renamed to
 # rune-api-client), the rune-run CLI when included (see above), the
@@ -242,7 +243,9 @@ case "$VERSION" in
     *[!A-Za-z0-9._-]*|"") die "unsafe VERSION value: '$VERSION'" ;;
 esac
 
+# Keep the internal paths that existing signed updaters extract.
 TOP_DIR="rune-api-client-$VERSION-linux-x86_64"
+BASENAME="Aether-$VERSION-linux-x86_64"
 STAGE="$STAGE_ROOT/$TOP_DIR"
 mkdir -p -- \
     "$STAGE/share/applications" \
@@ -333,6 +336,11 @@ fi
 )
 [ -s "$STAGE/SHA256SUMS" ] || die "failed to generate SHA256SUMS manifest."
 
+if [ "${BUILD_DEB:-0}" = 1 ]; then
+    [ -n "$CLI_SRC" ] || die "the Debian package requires rune-run"
+    bash "$ROOT_DIR/scripts/package-deb.sh" "$STAGE" "$VERSION" "$OUT_DIR/$BASENAME.deb"
+fi
+
 # --- archive ---------------------------------------------------------------------
 TAR_ARGS=(--sort=name --numeric-owner --owner=0 --group=0)
 if [ -n "${SOURCE_DATE_EPOCH:-}" ]; then
@@ -340,11 +348,11 @@ if [ -n "${SOURCE_DATE_EPOCH:-}" ]; then
 fi
 
 if command -v xz >/dev/null 2>&1; then
-    ARCHIVE_NAME="$TOP_DIR.tar.xz"
+    ARCHIVE_NAME="$BASENAME.tar.xz"
     tar "${TAR_ARGS[@]}" -cJf "$OUT_DIR/$ARCHIVE_NAME" -C "$STAGE_ROOT" "$TOP_DIR"
 else
     warn "xz not found; falling back to gzip (.tar.gz)."
-    ARCHIVE_NAME="$TOP_DIR.tar.gz"
+    ARCHIVE_NAME="$BASENAME.tar.gz"
     tar "${TAR_ARGS[@]}" -czf "$OUT_DIR/$ARCHIVE_NAME" -C "$STAGE_ROOT" "$TOP_DIR"
 fi
 

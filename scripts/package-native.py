@@ -1,6 +1,7 @@
 """Package and check the macOS and Windows release binaries from the workspace root."""
 import hashlib
 import json
+import os
 import plistlib
 import shutil
 import subprocess
@@ -41,7 +42,55 @@ def mac_app(stage, binary, version):
         "CFBundleVersion": version,
         "NSHighResolutionCapable": True,
     }))
+    shutil.copy(stage / "THIRD_PARTY_LICENSES.txt", contents / "Resources")
     run("codesign", "--force", "--sign", "-", app)
+
+
+def mac_dmg(stage, output):
+    import dmgbuild
+
+    app = stage / f"{APP}.app"
+    background = stage.parent / "background.png"
+    run("sips", "-s", "format", "png", "packaging/dmg-background.svg", "--out", background)
+    dmgbuild.build_dmg(str(output), APP, settings={
+        "format": "UDZO",
+        "files": [str(app)],
+        "symlinks": {"Applications": "/Applications"},
+        "icon": str(app / "Contents/Resources/Aether.icns"),
+        "background": str(background),
+        "window_rect": ((120, 120), (640, 360)),
+        "icon_size": 104,
+        "text_size": 14,
+        "icon_locations": {app.name: (160, 174), "Applications": (480, 174)},
+    })
+    mount = stage.parent / "mounted"
+    mount.mkdir()
+    run("hdiutil", "attach", "-readonly", "-nobrowse", "-mountpoint", mount, output)
+    try:
+        run("codesign", "--verify", "--strict", mount / app.name)
+        if (mount / "Applications").readlink() != Path("/Applications"):
+            raise SystemExit("Wrong DMG install destination")
+        if not (mount / ".DS_Store").is_file() or not (mount / ".background.png").is_file():
+            raise SystemExit("Missing DMG layout")
+    finally:
+        run("hdiutil", "detach", mount)
+
+
+def windows_setup(stage, output, version):
+    from PIL import Image
+
+    compiler = shutil.which("ISCC.exe") or Path(os.environ["ProgramFiles(x86)"]) / "Inno Setup 6/ISCC.exe"
+    icon = stage.parent / "Aether.ico"
+    with Image.open("design/logos/02-port.png") as image:
+        image.save(icon)
+    run(compiler, f"/DAppVersion={version}", f"/DStage={stage}", f"/DAppIcon={icon}",
+        f"/O{output.parent}", f"/F{output.stem}", "packaging/windows.iss")
+
+
+def checksum(path):
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    path.with_name(path.name + ".sha256").write_bytes(f"{digest}  {path.name}\n".encode())
+    print(path)
 
 
 def check_windows_update(binary, root):
@@ -101,9 +150,11 @@ def package(platform, root):
     else:
         shutil.copy(build / "desktop.exe", stage / f"{APP}.exe")
 
-    dist = Path("target/dist")
+    dist = build.parent / "dist"
     dist.mkdir(parents=True, exist_ok=True)
-    archive = Path(shutil.make_archive(str(dist / stage.name), "zip", root, stage.name))
+    # Keep the original folder inside the ZIP for clients released before the rename.
+    name = f"Aether-{version}-{platform}"
+    archive = Path(shutil.make_archive(str(dist / name), "zip", root, stage.name))
     check = root / "check"
     if mac:
         run("ditto", "-x", "-k", archive, check)
@@ -117,9 +168,14 @@ def package(platform, root):
     if subprocess.check_output([binary, "--version"], text=True).strip() != f"rune-run {version}":
         raise SystemExit("CLI version does not match desktop version")
     run(sys.executable, "scripts/check-runner.py", binary)
-    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-    archive.with_suffix(".zip.sha256").write_bytes(f"{digest}  {archive.name}\n".encode())
-    print(archive)
+    checksum(archive)
+    if mac:
+        installer = dist / f"{name}.dmg"
+        mac_dmg(stage, installer)
+    else:
+        installer = dist / f"{name}-setup.exe"
+        windows_setup(stage, installer, version)
+    checksum(installer)
 
 
 if __name__ == "__main__":

@@ -2,11 +2,12 @@
 set -euo pipefail
 version=${1:?expected release version}
 package="rune-api-client-$version-linux-x86_64"
+archive="Aether-$version-linux-x86_64.tar.xz"
 dist=${2:-target/dist}
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
-(cd "$dist" && sha256sum -c "$package.tar.xz.sha256")
-tar -xJf "$dist/$package.tar.xz" -C "$tmp"
+(cd "$dist" && sha256sum -c "$archive.sha256")
+tar -xJf "$dist/$archive" -C "$tmp"
 (
     cd "$tmp/$package"
     sha256sum --quiet -c SHA256SUMS

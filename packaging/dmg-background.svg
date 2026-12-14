@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360" viewBox="0 0 640 360">
+  <rect width="640" height="360" fill="#f5f5f7"/>
+  <g fill="#171717">
+    <rect x="187" y="42" width="40" height="40" rx="9"/>
+    <path transform="translate(187 42) scale(.3125)" fill="#f4f4f4" fill-rule="evenodd"
+          d="M24 24H104V104H88V40H40V88H72V104H24ZM56 56H72V72H56Z"/>
+    <text x="241" y="72" font-family="Helvetica Neue" font-weight="bold" font-size="27">Aether API Client</text>
+  </g>
+  <path d="M278 174h84m-20-20 20 20-20 20" fill="none" stroke="#56565e"
+        stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="320" y="316" text-anchor="middle" fill="#505058" font-family="Helvetica Neue" font-size="16">Drag Aether API Client to Applications to install.</text>
+</svg>

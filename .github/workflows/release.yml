@@ -12,43 +12,8 @@ jobs:
   checks:
     uses: ./.github/workflows/ci.yml
 
-  package:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Match stable version to desktop and CLI
-        run: |
-          version=$(python3 -c 'import tomllib; print(tomllib.load(open("desktop/Cargo.toml","rb"))["package"]["version"])')
-          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$GITHUB_REF_NAME" == "v$version" ]]
-          echo "VERSION=$version" >> "$GITHUB_ENV"
-      - name: Install Linux dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libdbus-1-dev xz-utils
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: linux-sources-${{ hashFiles('Cargo.lock') }}
-      - name: Build and check the Linux x86_64 distribution
-        run: |
-          cargo build --release --locked --bin desktop --bin rune-run
-          scripts/package-linux.sh
-          scripts/check-package.sh "$VERSION"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: linux-x86_64
-          path: target/dist/*
-          if-no-files-found: error
-          retention-days: 7
-
   publish:
-    needs: [checks, package]
+    needs: checks
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -57,17 +22,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Match stable version to desktop and CLI
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("desktop/Cargo.toml","rb"))["package"]["version"])')
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$GITHUB_REF_NAME" == "v$version" ]]
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           merge-multiple: true
           path: dist
-      - name: Verify the native downloads for this tag
-        working-directory: dist
-        run: |
-          for platform in macos-arm64 windows-x86_64; do
-            zip="rune-api-client-${GITHUB_REF_NAME#v}-$platform.zip"
-            sha256sum "$zip" | cmp - "$zip.sha256"
-          done
+      - name: Verify all six downloads and prepare previous updater filenames
+        run: python3 scripts/prepare-release.py "${GITHUB_REF_NAME#v}" dist
       - name: Sign update manifests for all three platforms
         env:
           AETHER_RELEASE_KEY: ${{ secrets.AETHER_RELEASE_KEY }}
@@ -81,10 +45,15 @@ jobs:
             highest=$(printf '%s\n' "$latest" "$GITHUB_REF_NAME" | sort -V | tail -1)
             [[ "$highest" == "$GITHUB_REF_NAME" ]] || { echo "A newer release exists"; exit 1; }
           fi
+          base="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/Aether-${GITHUB_REF_NAME#v}"
           gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --latest \
             --title "Aether API Client $GITHUB_REF_NAME" --generate-notes \
-            --notes "Download the archive and matching .sha256 for your system. Each archive includes rune-run.
+            --notes "### Install Aether API Client
 
-          - macOS (Apple silicon): Extract the macos-arm64 ZIP. Move Aether API Client.app to Applications. This build has an ad hoc signature, not Apple notarization.
-          - Windows (x64): Extract the windows-x86_64 ZIP. Run Aether API Client.exe. This build has no publisher signature.
-          - Linux (x86_64): Extract the tar.xz and run ./install.sh. The desktop app checks for signed updates at startup and every 24 hours. Use Settings → Updates to change this."
+          - **macOS (Apple silicon):** [Download DMG]($base-macos-arm64.dmg). Drag Aether to Applications. Ad hoc signature, not Apple notarization.
+          - **Windows (x64):** [Download Setup]($base-windows-x86_64-setup.exe). Install for your user account. No publisher signature.
+          - **Debian / Ubuntu (amd64):** [Download DEB]($base-linux-x86_64.deb). Use your package manager to install and upgrade.
+          - **Linux (x86_64) without root:** [Download tar.xz]($base-linux-x86_64.tar.xz). Extract and run ./install.sh for automatic updates.
+
+          [macOS ZIP]($base-macos-arm64.zip) and [Windows ZIP]($base-windows-x86_64.zip) include the desktop app and rune-run CLI.
+          Verify downloads with the matching .sha256 files. Existing installations use the rune-api-client archive copies for updates."
