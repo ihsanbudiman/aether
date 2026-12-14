@@ -569,6 +569,44 @@ fn settings(s: &State) -> El {
             .wrap_anywhere()
         },
     ]);
+    let mut release = line(8.)
+        .child(label(
+            concat!("Aether ", env!("CARGO_PKG_VERSION")),
+            13.,
+            INK,
+        ))
+        .child(spacer());
+    let updater = &s.updater;
+    let mut content = content;
+    if updater.managed {
+        use crate::state::updates::Action;
+        if updater.busy {
+            release = release.child(hint("Checking for updates…"));
+        } else if !updater.restart {
+            let enable = !updater.automatic;
+            release = release.children([
+                secondary(
+                    if enable {
+                        "Enable auto-updates"
+                    } else {
+                        "Disable auto-updates"
+                    },
+                    move |s| s.update_app(Action::Automatic(enable)),
+                ),
+                secondary("Update now", |s| s.update_app(Action::Install)),
+            ]);
+        }
+        content = content.child(release);
+        if !updater.message.is_empty() && !updater.busy {
+            content = content.child(hint(&updater.message));
+        } else if !updater.busy {
+            content = content.child(hint(
+                "Auto-updates install signed GitHub releases at startup.",
+            ));
+        }
+    } else {
+        content = content.child(release);
+    }
     frame("Settings", 470., content, Some(footer("Save changes")))
 }
 

@@ -88,6 +88,20 @@ remove_file() {
     fi
 }
 
+ROOT="$BIN_DIR/.aether-client"
+if [ -d "$ROOT" ] && [ ! -L "$ROOT" ]; then
+    exec 9<"$ROOT"
+    flock -n 9 || die "an update is already in progress"
+    remove_file "$ROOT/current"
+    remove_file "$ROOT/automatic"
+    for build in "$ROOT"/build.????????; do
+        [ -d "$build" ] && [ ! -L "$build" ] || continue
+        remove_file "$build/$APP_BIN"
+        remove_file "$build/$CLI_BIN"
+        rmdir -- "$build" 2>/dev/null || true
+    done
+    rmdir -- "$ROOT" 2>/dev/null || true
+fi
 remove_file "$BIN_DIR/$APP_BIN"
 remove_file "$BIN_DIR/$CLI_BIN"
 remove_file "$DATA_HOME/applications/$DESKTOP_FILE"

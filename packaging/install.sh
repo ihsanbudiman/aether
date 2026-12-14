@@ -6,7 +6,7 @@
 # system directories, and is safe to re-run to upgrade in place.
 #
 # Usage:
-#   ./install.sh [PATH-TO-BINARY]
+#   ./install.sh [--auto-update] [PATH-TO-BINARY]
 #
 # With no argument the binary is looked for next to this script
 # (rune-api-client, as shipped in the archive) and then in
@@ -32,7 +32,7 @@ die() { printf 'install.sh: %s\n' "$*" >&2; exit 1; }
 
 usage() {
     cat <<'EOF'
-Usage: install.sh [PATH-TO-BINARY]
+Usage: install.sh [--auto-update] [PATH-TO-BINARY]
 
 User-local install of Aether API Client. Copies:
   binary      -> <bin dir>/rune-api-client
@@ -49,11 +49,18 @@ app still installs on its own.
 <bin dir>  is $XDG_BIN_HOME, or ~/.local/bin
 <data dir> is $XDG_DATA_HOME, or ~/.local/share
 Setting RUNE_API_CLIENT_PREFIX overrides both (<prefix>/bin, <prefix>/share).
+--auto-update enables signed GitHub updates on desktop startup for the full
+release package. You can also enable or disable them later in Settings.
 Re-running install.sh upgrades in place; application data is untouched.
 EOF
 }
 
 # --- argument -------------------------------------------------------------
+AUTO_UPDATE=0
+if [ "${1:-}" = --auto-update ]; then
+    AUTO_UPDATE=1
+    shift
+fi
 BIN_SRC_ARG=""
 case "${1:-}" in
     -h|--help) usage; exit 0 ;;
@@ -159,14 +166,39 @@ fi
 # --- install ---------------------------------------------------------------
 mkdir -p -- "$BIN_DIR" "$APP_DIR" "$ICON_DIR"
 
-install -m 0755 -- "$BIN_SRC" "$BIN_DIR/$APP_BIN"
-printf 'installed: %s\n' "$BIN_DIR/$APP_BIN"
-
-if [ -n "$CLI_SRC" ]; then
-    install -m 0755 -- "$CLI_SRC" "$BIN_DIR/$CLI_BIN"
-    printf 'installed: %s\n' "$BIN_DIR/$CLI_BIN"
+# Only complete, packaged installations participate in background updates.
+# Both entry points follow one link so activation changes them as a pair.
+ROOT="$BIN_DIR/.aether-client"
+if [ -z "$BIN_SRC_ARG" ] && [ -z "${RUNE_RUN_BIN:-}" ] && [ -n "$CLI_SRC" ] && [ -f "$SCRIPT_DIR/SHA256SUMS" ]; then
+    mkdir -p -m 0700 -- "$ROOT"
+    exec 9<"$ROOT"
+    flock -n 9 || die "an update is already in progress"
+    build=$(mktemp -d "$ROOT/build.XXXXXXXX")
+    install -m 0755 -- "$BIN_SRC" "$build/$APP_BIN"
+    install -m 0755 -- "$CLI_SRC" "$build/$CLI_BIN"
+    previous=$(readlink "$ROOT/current" || true)
+    ln -s -- "${build##*/}" "$build.link"
+    mv -Tf -- "$build.link" "$ROOT/current"
+    for name in "$APP_BIN" "$CLI_BIN"; do
+        ln -sfnT -- ".aether-client/current/$name" "$BIN_DIR/$name"
+        printf 'installed: %s\n' "$BIN_DIR/$name"
+    done
+    if [[ $previous =~ ^build\.[a-zA-Z0-9]{8}$ ]] && [ ! -L "$ROOT/$previous" ]; then
+        rm -f -- "$ROOT/$previous/$APP_BIN" "$ROOT/$previous/$CLI_BIN"
+        rmdir -- "$ROOT/$previous" 2>/dev/null || true
+    fi
+    if [ "$AUTO_UPDATE" = 1 ]; then touch "$ROOT/automatic"; fi
+    printf 'Manage automatic GitHub updates in Settings.\n'
 else
-    printf 'install.sh: no %s CLI found; desktop-only install.\n' "$CLI_BIN" >&2
+    [ "$AUTO_UPDATE" = 0 ] || die "--auto-update requires a complete release archive"
+    install -m 0755 -- "$BIN_SRC" "$BIN_DIR/$APP_BIN"
+    printf 'installed: %s\n' "$BIN_DIR/$APP_BIN"
+    if [ -n "$CLI_SRC" ]; then
+        install -m 0755 -- "$CLI_SRC" "$BIN_DIR/$CLI_BIN"
+        printf 'installed: %s\n' "$BIN_DIR/$CLI_BIN"
+    else
+        printf 'install.sh: no %s CLI found; desktop-only install.\n' "$CLI_BIN" >&2
+    fi
 fi
 
 if [ -n "$DESKTOP_SRC" ]; then

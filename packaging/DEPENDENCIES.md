@@ -41,7 +41,11 @@ command-line tool and needs no display, Wayland/X11, or libxkbcommon.
   endpoints (tonic with native roots) — so a populated system trust
   store (distribution "ca-certificates" package) must be present for
   TLS endpoints.
-- **Network reachability to the endpoints you use — and nothing else.**
+- **Update tools.** Installing the full release uses Bash, GNU coreutils
+  and `flock` from util-linux. Updating also needs `/usr/bin/tar` and xz
+  (Ubuntu packages `tar` and `xz-utils`). Checks use HTTPS to GitHub and
+  its release asset hosts only when enabled or triggered in Settings.
+- **Network reachability for API requests.**
   Connections are made only when you act (desktop **Send**, a
   **Protocols** connect/discover/invoke, or a `rune-run` run) and only
   to the host/port in the URL you supplied (WebSocket: `ws://`/`wss://`

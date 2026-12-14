@@ -51,10 +51,9 @@ commands are otherwise identical.)
 
 `install.sh`:
 
-- copies the binary to `~/.local/bin/rune-api-client` (mode 0755),
-- copies `rune-run` to `~/.local/bin/rune-run` alongside it when the
-  CLI is included in the archive (mode 0755; a desktop-only archive
-  installs without it, as before),
+- installs both executables in a private `.aether-client` directory under
+  `~/.local/bin` and links `rune-api-client` and `rune-run` there through
+  a shared `current` link. Custom and desktop-only installs copy files directly,
 - copies the launcher to `~/.local/share/applications/` and the icon to
   `~/.local/share/icons/hicolor/scalable/apps/`,
 - honours `XDG_BIN_HOME` and `XDG_DATA_HOME` when they are absolute, and
@@ -159,14 +158,31 @@ Notes (all deliberate):
 
 ## 3. Upgrade
 
-Extract the new archive anywhere, enter it, and run `./install.sh`
+**Settings** shows the running version. In a full Linux release installed
+with this script, select **Enable auto-updates** to check immediately and
+on each desktop launch. You can also install with `./install.sh --auto-update`.
+The default for new installations is off. Reinstalling keeps your choice.
+**Disable auto-updates** stops future checks. **Update now** does a single
+check and installs any newer stable version without changing the preference.
+
+Aether downloads a signed version and SHA-256 digest from
+[GitHub Releases](https://github.com/ihsanbudiman/aether/releases/latest)
+and verifies the Ed25519 signature against its embedded key. It only
+downloads a newer stable Linux x86_64 archive. After checking its digest
+it extracts the two executables and switches them together. Restart the
+desktop app to use the upgrade. Running sessions stay open. If a download
+or verification fails, the installed version stays available. See Settings
+for status. Source builds, manual copies and standalone CLI runs never check.
+
+For a manual upgrade or to refresh launcher files, extract the new
+archive anywhere, enter it, and run `./install.sh`
 again. The binary, the CLI (when included), the launcher and the icon
 are overwritten in place; your saved work is not touched (see "Data
 and secrets" below).
 
 ## 4. Uninstall
 
-From an extracted copy of the archive (any version works):
+Use the uninstaller from this release or a newer one to remove the managed binaries and links.
 
 ```sh
 ./uninstall.sh
@@ -201,7 +217,10 @@ you want them gone as well.
 
 ### When does anything contact the network?
 
-Only on actions you take, and only to the endpoint you named:
+If you enable automatic updates, the desktop checks GitHub Releases at
+startup. **Update now** also contacts GitHub. These requests send no
+workspace data, cookies or API credentials. Other connections depend
+on your actions.
 
 - the desktop app sends an HTTP request when you choose **Send**
   (the URL is the request's, after variable expansion),

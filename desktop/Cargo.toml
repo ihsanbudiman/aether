@@ -11,6 +11,8 @@ protocol-client = { path = "../protocol-client" }
 url = "2"
 base64 = "0.22"
 ring = "0.17"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls-native-roots"] }
+semver = "1"
 serde = {version="1",features=["derive"]}
 rune = { git = "https://github.com/anomalyco/rune", rev = "0d44733ce9b0e345f991afca745373a445ff5479", default-features = false, features = ["png", "svg", "wayland-csd-title", "x11", "accessibility", "dbus"] }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "0d44733ce9b0e345f991afca745373a445ff5479", default-features = false, features = ["code-editor"] }

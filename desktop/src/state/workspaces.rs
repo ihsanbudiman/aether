@@ -89,6 +89,7 @@ impl State {
         // Keep the event channel and a rising tab sequence, so nothing from
         // the closed workspace can match a tab of the new one.
         let mut next = State {
+            updater: std::mem::take(&mut self.updater),
             sink: self.sink.take(),
             updates: self.updates.take(),
             sequence: self.sequence,
@@ -98,8 +99,10 @@ impl State {
             ..State::default()
         };
         // Late events, such as a keyring value read for the old workspace.
-        if let Some(rx) = &next.updates {
-            while rx.try_recv().is_ok() {}
+        while let Some(event) = next.updates.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            if let super::Update::Release(status) = event {
+                next.received_release(status);
+            }
         }
         next.adopt(id, Ok(opened));
         if let Some(store) = next.store.take() {

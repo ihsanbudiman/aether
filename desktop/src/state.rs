@@ -6,6 +6,7 @@ use model::{Auth, Environment, History, Request, Workspace, interchange};
 use rune::{Tx, Waker};
 mod recovery;
 mod trash;
+pub mod updates;
 mod versions;
 mod workspaces;
 
@@ -135,6 +136,7 @@ pub struct Run {
     variables: std::collections::BTreeMap<String, String>,
 }
 enum Update {
+    Release(updates::Updater),
     Network(
         u64,
         u64,
@@ -173,6 +175,7 @@ pub struct Rename {
 }
 #[derive(Default)]
 pub struct State {
+    pub updater: updates::Updater,
     pub appearance: crate::appearance::Appearance,
     initialize_appearance: bool,
     pub ws: Workspace,
@@ -312,6 +315,9 @@ impl State {
         let sink = Sink(tx, wake);
         self.sink = Some(sink.clone());
         self.updates = Some(rx);
+        if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            self.update_app(updates::Action::Startup);
+        }
         if let Some(store) = self.store.take() {
             self.start_worker(store);
             if self.initialize_appearance {
@@ -379,6 +385,7 @@ impl State {
             changed = true;
             use persistence::Event::*;
             match update {
+                Update::Release(status) => self.received_release(status),
                 Update::Network(id, num, result, media) => {
                     if let Some(tab) = self
                         .tabs

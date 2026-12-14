@@ -2,6 +2,19 @@
 
 A local HTTP, GraphQL, gRPC and WebSocket client for Linux x86_64 and Apple silicon Macs built in Rust with Rune. Choose System, Light or Dark appearance. It opens an empty GET request on first launch. No account or external demo service is needed.
 
+## Install and update on Linux
+
+Download the Linux x86_64 `.tar.xz` and matching `.sha256` from
+[GitHub Releases](https://github.com/ihsanbudiman/aether/releases/latest).
+[Verify and extract the archive](packaging/README.md), then run
+`./install.sh` for a local install or `./install.sh --auto-update` to enable
+automatic upgrades. No sudo is needed.
+
+In **Settings**, choose **Enable auto-updates** to install newer signed
+releases on launch or **Update now** for a one-time install. Restart Aether
+to use the new version. The desktop and `rune-run` update together. Source
+builds and the CLI itself never check for updates.
+
 ## Run
 
 Use Rustup or mise with the pinned Rust 1.99.1 toolchain. From the project root, run the following command.
@@ -181,3 +194,26 @@ The archive and checksum are written to `target/dist/`. See [installation instru
 See the [native before and after screenshots](docs/design-review/README.md) for the request workflow in both themes.
 
 The [Doop prototype](https://doop.design/c/OZpna2KnSC/proto) is preserved separately for visual comparisons. Run `cargo run --locked --bin design-demo -- --screen 1` for the fixture or `scripts/live-ui.sh` for the six design captures. This demo uses synthetic data and never sends requests.
+
+## Publish a release
+
+[CI](https://github.com/ihsanbudiman/aether/actions/workflows/ci.yml) runs
+on pull requests and pushes to `main`. The [release workflow](.github/workflows/release.yml)
+also runs CI on the tagged commit. Only stable tags matching the desktop
+package version can publish. For example, the next patch can use the following steps.
+
+1. Change `version` in `desktop/Cargo.toml` to `0.1.1`. Run
+   `cargo update --offline -p desktop` and confirm only the desktop version
+   changed in `Cargo.lock`. Commit both files with the release changes.
+2. Push the tested commit to `main`, then run `git tag v0.1.1` and
+   `git push origin v0.1.1` on that commit.
+3. Follow the [release run](https://github.com/ihsanbudiman/aether/actions/workflows/release.yml).
+   GitHub builds on Ubuntu 24.04 x86_64, checks the archive, installation,
+   CLI and uninstall, and publishes the archive, checksum and signed update
+   metadata after all checks pass. Never move a published tag.
+
+The signing step requires the Ed25519 PEM private key in the repository
+Actions secret `AETHER_RELEASE_KEY`. The public key lives in
+[`packaging/release.pub`](packaging/release.pub). Keep the private key out
+of source control. Replacing it requires a transition release signed with
+the old key or a manual reinstall for existing users.

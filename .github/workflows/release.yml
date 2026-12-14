@@ -1,0 +1,79 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency: aether-stable-release
+
+jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
+
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Match stable version to desktop and CLI
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("desktop/Cargo.toml","rb"))["package"]["version"])')
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$GITHUB_REF_NAME" == "v$version" ]]
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libdbus-1-dev xz-utils
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: linux-sources-${{ hashFiles('Cargo.lock') }}
+      - name: Build and check the Linux x86_64 distribution
+        run: |
+          cargo build --release --locked --bin desktop --bin rune-run
+          scripts/package-linux.sh
+          scripts/check-package.sh "$VERSION"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-x86_64
+          path: target/dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: [checks, package]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-x86_64
+          path: dist
+      - name: Sign the version and archive hash
+        env:
+          AETHER_RELEASE_KEY: ${{ secrets.AETHER_RELEASE_KEY }}
+        run: scripts/sign-release.sh "${GITHUB_REF_NAME#v}" dist
+      - name: Publish the verified tag and all assets together
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases" --jq '[.[] | select(.draft == false and .prerelease == false)] | .[].tag_name')
+          if [[ -n "$latest" ]]; then
+            highest=$(printf '%s\n' "$latest" "$GITHUB_REF_NAME" | sort -V | tail -1)
+            [[ "$highest" == "$GITHUB_REF_NAME" ]] || { echo "A newer release exists"; exit 1; }
+          fi
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --latest \
+            --title "Aether API Client $GITHUB_REF_NAME" --generate-notes \
+            --notes "Linux x86_64 · Download the tar.xz and its .sha256, verify with sha256sum -c, extract and run ./install.sh. Choose Enable auto-updates in Settings to receive signed updates."
