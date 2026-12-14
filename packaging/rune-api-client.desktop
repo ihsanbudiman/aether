@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Aether API Client
+GenericName=API Client
+Comment=Create, send and inspect HTTP requests
+Exec=rune-api-client
+Icon=rune-api-client
+Terminal=false
+Categories=Development;
+Keywords=api;http;rest;client;request;

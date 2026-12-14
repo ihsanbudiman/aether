@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" role="img" aria-label="Aether Port — Lowercase A">
+  <title>Aether Port — Lowercase A</title>
+  <rect width="128" height="128" rx="28" fill="#171717"/>
+  <!-- Outer 'a' shell with crisp open entry at top-left, continuous right stem, generous bottom bowl -->
+  <path fill="#f4f4f4" fill-rule="evenodd" d="
+    M26.5 24 H90 A14 14 0 0 1 104 38 V101.5 A2.5 2.5 0 0 1 101.5 104 H90.5 A2.5 2.5 0 0 1 88 101.5
+    V95 A14 14 0 0 1 74 104 H38 A14 14 0 0 1 24 90 V62 A14 14 0 0 1 38 48 H88
+    V44 A4 4 0 0 0 84 40 H26.5 A2.5 2.5 0 0 1 24 37.5 V26.5 A2.5 2.5 0 0 1 26.5 24 Z
+    M43 64 A3 3 0 0 0 40 67 V85 A3 3 0 0 0 43 88 H74 A14 14 0 0 0 88 74 V64 Z"/>
+  <!-- Centered port pin inside bowl -->
+  <rect x="57" y="70" width="12" height="12" rx="2.5" fill="#f4f4f4"/>
+</svg>

@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" role="img" aria-label="Aether — Pixel">
+  <title>Aether — Pixel</title>
+  <desc>A stepped capital A built on a square grid.</desc>
+  <rect width="128" height="128" rx="26" fill="#171717"/>
+  <path fill="#f4f4f4" fill-rule="evenodd" d="M24 104V44H34V34H44V24H84V34H94V44H104V104H84V84H44V104ZM44 64H84V54H74V44H54V54H44Z"/>
+</svg>

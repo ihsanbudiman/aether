@@ -1,0 +1,117 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <radialGradient id="canvasBg" cx="50%" cy="42%" r="68%">
+      <stop offset="0%" stop-color="#141418"/>
+      <stop offset="100%" stop-color="#0b0b0d"/>
+    </radialGradient>
+    <linearGradient id="tileRim" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.30"/>
+      <stop offset="32%" stop-color="#ffffff" stop-opacity="0.10"/>
+      <stop offset="70%" stop-color="#ffffff" stop-opacity="0.03"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.12"/>
+    </linearGradient>
+    <linearGradient id="topSheen" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.08"/>
+      <stop offset="35%" stop-color="#ffffff" stop-opacity="0.0"/>
+    </linearGradient>
+    <filter id="tileShadow" x="-18%" y="-14%" width="136%" height="142%">
+      <feDropShadow dx="0" dy="26" stdDeviation="24" flood-color="#000000" flood-opacity="0.78"/>
+      <feDropShadow dx="0" dy="6" stdDeviation="6" flood-color="#000000" flood-opacity="0.55"/>
+    </filter>
+    <filter id="glyphShadow" x="-25%" y="-25%" width="150%" height="150%">
+      <feDropShadow dx="0" dy="14" stdDeviation="12" flood-color="#000000" flood-opacity="0.65"/>
+    </filter>
+    <clipPath id="tileClip">
+      <rect x="196" y="196" width="632" height="632" rx="142"/>
+    </clipPath>
+    
+    <linearGradient id="bg20" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#202228"/>
+      <stop offset="45%" stop-color="#0d0e11"/>
+      <stop offset="100%" stop-color="#050507"/>
+    </linearGradient>
+    <linearGradient id="pianoSheen20" x1="0%" y1="0%" x2="80%" y2="80%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.14"/>
+      <stop offset="38%" stop-color="#ffffff" stop-opacity="0.03"/>
+      <stop offset="42%" stop-color="#ffffff" stop-opacity="0"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="chromeMain20" x1="15%" y1="0%" x2="85%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="22%" stop-color="#e2e8f0"/>
+      <stop offset="42%" stop-color="#64748b"/>
+      <stop offset="52%" stop-color="#1e293b"/>
+      <stop offset="68%" stop-color="#cbd5e1"/>
+      <stop offset="86%" stop-color="#f8fafc"/>
+      <stop offset="100%" stop-color="#94a3b8"/>
+    </linearGradient>
+    <linearGradient id="chromeSpec20" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.95"/>
+      <stop offset="45%" stop-color="#ffffff" stop-opacity="0.25"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.75"/>
+    </linearGradient>
+    <radialGradient id="dropChrome20" cx="38%" cy="32%" r="65%">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="32%" stop-color="#e2e8f0"/>
+      <stop offset="58%" stop-color="#475569"/>
+      <stop offset="82%" stop-color="#cbd5e1"/>
+      <stop offset="100%" stop-color="#1e293b"/>
+    </radialGradient>
+    <radialGradient id="studioSpot20" cx="50%" cy="46%" r="48%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </radialGradient>
+    
+  </defs>
+
+  <!-- Studio backdrop -->
+  <rect width="1024" height="1024" fill="url(#canvasBg)"/>
+
+  <!-- Squircle body with studio shadow -->
+  <g filter="url(#tileShadow)">
+    <rect x="196" y="196" width="632" height="632" rx="142" fill="url(#bg20)"/>
+  </g>
+
+  <!-- Clipped interior content -->
+  <g clip-path="url(#tileClip)">
+    <rect x="196" y="196" width="632" height="632" rx="142" fill="url(#topSheen)"/>
+    
+    <polygon points="196,196 710,196 196,650" fill="url(#pianoSheen20)"/>
+    <circle cx="512" cy="500" r="240" fill="url(#studioSpot20)"/>
+    
+    
+    <g filter="url(#glyphShadow)">
+      <!-- Sculptural aerodynamic liquid-chrome A crest -->
+      <path d="M512 308
+               C536 308, 554 326, 568 356
+               L694 646
+               C704 670, 688 692, 662 692
+               C636 692, 614 676, 602 646
+               L532 470
+               C524 448, 500 448, 492 470
+               L422 646
+               C410 676, 388 692, 362 692
+               C336 692, 320 670, 330 646
+               L456 356
+               C470 326, 488 308, 512 308 Z"
+            fill="url(#chromeMain20)" stroke="url(#chromeSpec20)" stroke-width="3"/>
+
+      <!-- Liquid specular ribbon along left slope -->
+      <path d="M474 366 L362 634 C356 648, 364 658, 376 654 C386 650, 392 640, 398 624 L490 398 C496 382, 482 356, 474 366 Z"
+            fill="#ffffff" fill-opacity="0.32"/>
+
+      <!-- Liquid specular edge on right crown -->
+      <path d="M512 320 C528 320, 540 334, 550 356 L610 496"
+            fill="none" stroke="#ffffff" stroke-opacity="0.72" stroke-width="5" stroke-linecap="round"/>
+
+      <!-- Suspended liquid-mercury droplet inside the arch -->
+      <path d="M512 536 C538 574, 560 606, 560 634 C560 664, 538 686, 512 686 C486 686, 464 664, 464 634 C464 606, 486 574, 512 536 Z"
+            fill="url(#dropChrome20)" stroke="#ffffff" stroke-opacity="0.55" stroke-width="2.5"/>
+      <ellipse cx="497" cy="612" rx="11" ry="18" fill="#ffffff" fill-opacity="0.75" transform="rotate(-18 497 612)"/>
+    </g>
+    
+  </g>
+
+  <!-- Crisp specular bevel stroke -->
+  <rect x="197.5" y="197.5" width="629" height="629" rx="140.5" fill="none" stroke="url(#tileRim)" stroke-width="3"/>
+</svg>

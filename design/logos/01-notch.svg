@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" role="img" aria-label="Aether — Notch">
+  <title>Aether — Notch</title>
+  <desc>A squared A with clipped shoulders and a split crossbar.</desc>
+  <rect width="128" height="128" rx="26" fill="#171717"/>
+  <path fill="#f4f4f4" fill-rule="evenodd" d="M26 102V44L44 26H84L102 44V102H80V80H60V62H80V46H48V102Z"/>
+</svg>

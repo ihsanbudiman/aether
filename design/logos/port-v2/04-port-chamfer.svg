@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" role="img" aria-label="Aether Port — Chamfered Hardware">
+  <title>Aether Port — Chamfered Hardware</title>
+  <rect width="128" height="128" rx="28" fill="#171717"/>
+  <path fill="#f4f4f4" d="
+    M36 24 H92 L104 36 V104 H88 V44 L84 40 H44 L40 44 V84 L44 88 H72 V104 H36 L24 92 V36 Z"/>
+  <polygon points="64,51 77,64 64,77 51,64" fill="#f4f4f4"/>
+</svg>

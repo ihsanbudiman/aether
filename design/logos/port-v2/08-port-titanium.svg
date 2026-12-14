@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" role="img" aria-label="Aether Port — Brushed Titanium">
+  <title>Aether Port — Brushed Titanium</title>
+  <defs>
+    <linearGradient id="bg08" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#f8fafc"/>
+      <stop offset="48%" stop-color="#d8dde4"/>
+      <stop offset="100%" stop-color="#aeb5c0"/>
+    </linearGradient>
+    <linearGradient id="rim08" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.90"/>
+      <stop offset="50%" stop-color="#ffffff" stop-opacity="0.20"/>
+      <stop offset="100%" stop-color="#475569" stop-opacity="0.35"/>
+    </linearGradient>
+    <linearGradient id="darkGlyph08" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#111214"/>
+      <stop offset="100%" stop-color="#27292e"/>
+    </linearGradient>
+    <linearGradient id="pin08" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#34d399"/>
+      <stop offset="55%" stop-color="#10b981"/>
+      <stop offset="100%" stop-color="#047857"/>
+    </linearGradient>
+  </defs>
+  <rect width="128" height="128" rx="28" fill="url(#bg08)"/>
+  <rect x="0.75" y="0.75" width="126.5" height="126.5" rx="27.25" fill="none" stroke="url(#rim08)" stroke-width="1.5"/>
+  <path fill="#ffffff" fill-opacity="0.58" transform="translate(0 1.2)" d="M38 24 H90 A14 14 0 0 1 104 38 V101.5 A2.5 2.5 0 0 1 101.5 104 H90.5 A2.5 2.5 0 0 1 88 101.5
+    V44 A4 4 0 0 0 84 40 H44 A4 4 0 0 0 40 44 V84 A4 4 0 0 0 44 88 H69.5
+    A2.5 2.5 0 0 1 72 90.5 V101.5 A2.5 2.5 0 0 1 69.5 104 H38 A14 14 0 0 1 24 90 V38 A14 14 0 0 1 38 24 Z"/>
+  <path fill="url(#darkGlyph08)" d="M38 24 H90 A14 14 0 0 1 104 38 V101.5 A2.5 2.5 0 0 1 101.5 104 H90.5 A2.5 2.5 0 0 1 88 101.5
+    V44 A4 4 0 0 0 84 40 H44 A4 4 0 0 0 40 44 V84 A4 4 0 0 0 44 88 H69.5
+    A2.5 2.5 0 0 1 72 90.5 V101.5 A2.5 2.5 0 0 1 69.5 104 H38 A14 14 0 0 1 24 90 V38 A14 14 0 0 1 38 24 Z"/>
+  <rect x="56" y="56" width="16" height="16" rx="3" fill="url(#pin08)"/>
+  <rect x="56.5" y="56.5" width="15" height="15" rx="2.5" fill="none" stroke="#a7f3d0" stroke-opacity="0.55" stroke-width="0.9"/>
+</svg>

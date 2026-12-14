@@ -1,0 +1,133 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <radialGradient id="canvasBg" cx="50%" cy="42%" r="68%">
+      <stop offset="0%" stop-color="#141418"/>
+      <stop offset="100%" stop-color="#0b0b0d"/>
+    </radialGradient>
+    <linearGradient id="tileRim" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.30"/>
+      <stop offset="32%" stop-color="#ffffff" stop-opacity="0.10"/>
+      <stop offset="70%" stop-color="#ffffff" stop-opacity="0.03"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.12"/>
+    </linearGradient>
+    <linearGradient id="topSheen" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.08"/>
+      <stop offset="35%" stop-color="#ffffff" stop-opacity="0.0"/>
+    </linearGradient>
+    <filter id="tileShadow" x="-18%" y="-14%" width="136%" height="142%">
+      <feDropShadow dx="0" dy="26" stdDeviation="24" flood-color="#000000" flood-opacity="0.78"/>
+      <feDropShadow dx="0" dy="6" stdDeviation="6" flood-color="#000000" flood-opacity="0.55"/>
+    </filter>
+    <filter id="glyphShadow" x="-25%" y="-25%" width="150%" height="150%">
+      <feDropShadow dx="0" dy="14" stdDeviation="12" flood-color="#000000" flood-opacity="0.65"/>
+    </filter>
+    <clipPath id="tileClip">
+      <rect x="196" y="196" width="632" height="632" rx="142"/>
+    </clipPath>
+    
+    <linearGradient id="bg10" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#191f2e"/>
+      <stop offset="55%" stop-color="#10131d"/>
+      <stop offset="100%" stop-color="#090b12"/>
+    </linearGradient>
+    <radialGradient id="caustic10" cx="50%" cy="52%" r="46%">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.46"/>
+      <stop offset="45%" stop-color="#2563eb" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#090b12" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="floorGlow10" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#7dd3fc" stop-opacity="0.58"/>
+      <stop offset="55%" stop-color="#38bdf8" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="fTL" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#f0f9ff"/>
+      <stop offset="100%" stop-color="#7dd3fc"/>
+    </linearGradient>
+    <linearGradient id="fTR" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#bae6fd"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+    <linearGradient id="fML" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#7dd3fc"/>
+      <stop offset="100%" stop-color="#2563eb"/>
+    </linearGradient>
+    <linearGradient id="fMR" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#1d4ed8"/>
+    </linearGradient>
+    <linearGradient id="fBL" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#3b82f6"/>
+      <stop offset="100%" stop-color="#1e3a8a"/>
+    </linearGradient>
+    <linearGradient id="fBR" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1d4ed8"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </linearGradient>
+    <filter id="glow10" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="16"/>
+    </filter>
+    
+  </defs>
+
+  <!-- Studio backdrop -->
+  <rect width="1024" height="1024" fill="url(#canvasBg)"/>
+
+  <!-- Squircle body with studio shadow -->
+  <g filter="url(#tileShadow)">
+    <rect x="196" y="196" width="632" height="632" rx="142" fill="url(#bg10)"/>
+  </g>
+
+  <!-- Clipped interior content -->
+  <g clip-path="url(#tileClip)">
+    <rect x="196" y="196" width="632" height="632" rx="142" fill="url(#topSheen)"/>
+    
+    
+    <!-- Subtle glossy smoked floor plane -->
+    <rect x="196" y="688" width="632" height="140" fill="#07090f" fill-opacity="0.72"/>
+    <line x1="196" y1="688" x2="828" y2="688" stroke="#7dd3fc" stroke-opacity="0.14" stroke-width="1.5"/>
+
+    <!-- Ambient caustics behind & on floor -->
+    <circle cx="512" cy="492" r="230" fill="url(#caustic10)"/>
+    <ellipse cx="512" cy="708" rx="150" ry="26" fill="url(#floorGlow10)"/>
+    <ellipse cx="512" cy="704" rx="68" ry="9" fill="#e0f2fe" fill-opacity="0.45" filter="url(#glow10)"/>
+
+    <!-- Hovering crystal diamond (8 crisp facets) -->
+    <g filter="url(#glyphShadow)">
+      <!-- Outer silhouette glow -->
+      <polygon points="512,286 672,492 512,670 352,492" fill="#38bdf8" fill-opacity="0.20" filter="url(#glow10)"/>
+
+      <!-- Upper outer left & right facets -->
+      <polygon points="512,286 352,492 438,492" fill="url(#fTL)"/>
+      <polygon points="512,286 672,492 586,492" fill="url(#fMR)"/>
+
+      <!-- Upper central crown facets -->
+      <polygon points="512,286 438,492 512,512" fill="#e0f2fe" fill-opacity="0.95"/>
+      <polygon points="512,286 586,492 512,512" fill="url(#fTR)"/>
+
+      <!-- Lower outer facets -->
+      <polygon points="352,492 438,492 512,670" fill="url(#fML)"/>
+      <polygon points="672,492 586,492 512,670" fill="url(#fBR)"/>
+
+      <!-- Lower inner facets -->
+      <polygon points="438,492 512,512 512,670" fill="url(#fBL)"/>
+      <polygon points="586,492 512,512 512,670" fill="#1e40af"/>
+
+      <!-- Crisp internal crystal edges & specular glint -->
+      <g fill="none" stroke="#e0f2fe" stroke-linejoin="round">
+        <polygon points="512,286 672,492 512,670 352,492" stroke-opacity="0.72" stroke-width="2.5"/>
+        <polyline points="352,492 438,492 512,512 586,492 672,492" stroke-opacity="0.65" stroke-width="2"/>
+        <line x1="512" y1="286" x2="438" y2="492" stroke-opacity="0.80" stroke-width="2"/>
+        <line x1="512" y1="286" x2="586" y2="492" stroke-opacity="0.55" stroke-width="2"/>
+        <line x1="512" y1="286" x2="512" y2="670" stroke-opacity="0.60" stroke-width="2"/>
+      </g>
+      <!-- Specular star glint on upper crown -->
+      <circle cx="512" cy="286" r="6" fill="#ffffff"/>
+      <circle cx="438" cy="492" r="4.5" fill="#ffffff" fill-opacity="0.9"/>
+    </g>
+    
+  </g>
+
+  <!-- Crisp specular bevel stroke -->
+  <rect x="197.5" y="197.5" width="629" height="629" rx="140.5" fill="none" stroke="url(#tileRim)" stroke-width="3"/>
+</svg>

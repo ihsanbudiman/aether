@@ -1,0 +1,19 @@
+[workspace]
+resolver = "3"
+members = ["desktop", "model", "storage", "transport","protocol-client"]
+
+[profile.dev]
+debug = 0
+
+# A splitter move still lays out and paints the window even with memoized rows.
+# Optimize Rune's frame loop without slowing incremental builds of our own code.
+[profile.dev.package.rune]
+opt-level = 2
+
+# Rune's platform and rendering forks must match the framework revision.
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "0d44733ce9b0e345f991afca745373a445ff5479" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "0d44733ce9b0e345f991afca745373a445ff5479" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "0d44733ce9b0e345f991afca745373a445ff5479" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "0d44733ce9b0e345f991afca745373a445ff5479" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "0d44733ce9b0e345f991afca745373a445ff5479" }

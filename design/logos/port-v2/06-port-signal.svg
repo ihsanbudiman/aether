@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" role="img" aria-label="Aether Port — Live Signal">
+  <title>Aether Port — Live Signal</title>
+  <defs>
+    <linearGradient id="bg06" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#24252a"/>
+      <stop offset="55%" stop-color="#17181b"/>
+      <stop offset="100%" stop-color="#101113"/>
+    </linearGradient>
+    <linearGradient id="rim06" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.28"/>
+      <stop offset="45%" stop-color="#ffffff" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.12"/>
+    </linearGradient>
+    <linearGradient id="glyph06" x1="15%" y1="0%" x2="85%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#d4d7de"/>
+    </linearGradient>
+    <radialGradient id="glow06" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#34d399" stop-opacity="0.58"/>
+      <stop offset="52%" stop-color="#10b981" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#10b981" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="pin06" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#6ee7b7"/>
+      <stop offset="45%" stop-color="#34d399"/>
+      <stop offset="100%" stop-color="#059669"/>
+    </linearGradient>
+    <filter id="sh06" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="2.5" stdDeviation="2.5" flood-color="#000000" flood-opacity="0.55"/>
+    </filter>
+  </defs>
+  <rect width="128" height="128" rx="28" fill="url(#bg06)"/>
+  <rect x="0.75" y="0.75" width="126.5" height="126.5" rx="27.25" fill="none" stroke="url(#rim06)" stroke-width="1.5"/>
+  <circle cx="64" cy="64" r="30" fill="url(#glow06)"/>
+  <path filter="url(#sh06)" fill="url(#glyph06)" d="M38 24 H90 A14 14 0 0 1 104 38 V101.5 A2.5 2.5 0 0 1 101.5 104 H90.5 A2.5 2.5 0 0 1 88 101.5
+    V44 A4 4 0 0 0 84 40 H44 A4 4 0 0 0 40 44 V84 A4 4 0 0 0 44 88 H69.5
+    A2.5 2.5 0 0 1 72 90.5 V101.5 A2.5 2.5 0 0 1 69.5 104 H38 A14 14 0 0 1 24 90 V38 A14 14 0 0 1 38 24 Z"/>
+  <!-- Crisp machined emerald LED square -->
+  <rect filter="url(#sh06)" x="56" y="56" width="16" height="16" rx="3" fill="url(#pin06)"/>
+  <rect x="56.5" y="56.5" width="15" height="15" rx="2.5" fill="none" stroke="#d1fae5" stroke-opacity="0.55" stroke-width="0.9"/>
+</svg>

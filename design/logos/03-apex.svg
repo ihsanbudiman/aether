@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" role="img" aria-label="Aether — Apex">
+  <title>Aether — Apex</title>
+  <desc>An open triangular A with a detached peak inside.</desc>
+  <rect width="128" height="128" rx="26" fill="#171717"/>
+  <path fill="#f4f4f4" fill-rule="evenodd" d="M18 100L54 26H74L110 100H86L64 52L42 100ZM52 100L64 74L76 100Z"/>
+</svg>

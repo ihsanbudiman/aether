@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" role="img" aria-label="Aether Port — Concentric">
+  <title>Aether Port — Concentric</title>
+  <rect width="128" height="128" rx="28" fill="#171717"/>
+  <path fill="#f4f4f4" d="M38 24 H90 A14 14 0 0 1 104 38 V101.5 A2.5 2.5 0 0 1 101.5 104 H90.5 A2.5 2.5 0 0 1 88 101.5
+    V44 A4 4 0 0 0 84 40 H44 A4 4 0 0 0 40 44 V84 A4 4 0 0 0 44 88 H69.5
+    A2.5 2.5 0 0 1 72 90.5 V101.5 A2.5 2.5 0 0 1 69.5 104 H38 A14 14 0 0 1 24 90 V38 A14 14 0 0 1 38 24 Z"/>
+  <rect x="56" y="56" width="16" height="16" rx="3" fill="#f4f4f4"/>
+</svg>

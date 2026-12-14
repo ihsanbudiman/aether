@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" role="img" aria-label="Aether — Ligature">
+  <title>Aether — Ligature</title>
+  <desc>A compact AE monogram with a shared vertical stem.</desc>
+  <rect width="128" height="128" rx="26" fill="#171717"/>
+  <path fill="#f4f4f4" fill-rule="evenodd" d="M14 100L44 28H110V46H80V56H104V72H80V82H110V100H60V84H42L36 100ZM48 68H60V40Z"/>
+</svg>

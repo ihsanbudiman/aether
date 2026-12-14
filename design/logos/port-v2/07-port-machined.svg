@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" role="img" aria-label="Aether Port — Machined Socket">
+  <title>Aether Port — Machined Socket</title>
+  <defs>
+    <linearGradient id="bg07" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#282a30"/>
+      <stop offset="50%" stop-color="#18191d"/>
+      <stop offset="100%" stop-color="#0f1013"/>
+    </linearGradient>
+    <linearGradient id="rim07" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.30"/>
+      <stop offset="40%" stop-color="#ffffff" stop-opacity="0.07"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.14"/>
+    </linearGradient>
+    <linearGradient id="well07" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#0a0b0d"/>
+      <stop offset="100%" stop-color="#17191f"/>
+    </linearGradient>
+    <linearGradient id="metal07" x1="10%" y1="0%" x2="90%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="45%" stop-color="#e5e7eb"/>
+      <stop offset="100%" stop-color="#a1a7b3"/>
+    </linearGradient>
+    <linearGradient id="pin07" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#e0f2fe"/>
+      <stop offset="45%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#0284c7"/>
+    </linearGradient>
+    <radialGradient id="cyanGlow07" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.55"/>
+      <stop offset="55%" stop-color="#0284c7" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#0284c7" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="sh07" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="3" stdDeviation="2.8" flood-color="#000000" flood-opacity="0.65"/>
+    </filter>
+  </defs>
+  <rect width="128" height="128" rx="28" fill="url(#bg07)"/>
+  <rect x="13" y="13" width="102" height="102" rx="20" fill="url(#well07)" stroke="#ffffff" stroke-opacity="0.07" stroke-width="1"/>
+  <rect x="0.75" y="0.75" width="126.5" height="126.5" rx="27.25" fill="none" stroke="url(#rim07)" stroke-width="1.5"/>
+  <circle cx="64" cy="64" r="30" fill="url(#cyanGlow07)"/>
+  <path filter="url(#sh07)" fill="url(#metal07)" d="
+    M37 25 H91 L103 37 V103 H87 V44 L84 41 H44 L41 44 V84 L44 87 H72 V103 H37 L25 91 V37 Z"/>
+  <path fill="none" stroke="#ffffff" stroke-opacity="0.5" stroke-width="0.9" d="M37.5 25.75 H90.5 L102.25 37.5 V102.25"/>
+  <polygon filter="url(#sh07)" points="64,51 77,64 64,77 51,64" fill="url(#pin07)"/>
+  <polygon points="64,54.5 72.5,63 64,64 55.5,63" fill="#ffffff" fill-opacity="0.45"/>
+</svg>

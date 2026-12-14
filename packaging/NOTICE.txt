@@ -1,0 +1,74 @@
+Aether API Client — notices
+=========================
+
+This archive contains the Aether API Client desktop binary (shipped as
+"rune-api-client"), the "rune-run" command-line collection runner
+(shipped as "rune-run" in archives that include it), a desktop
+launcher entry, an application icon, user-local install/uninstall
+scripts, and documentation. It is a Linux x86_64 user-local package:
+the install script writes only under the installing user's home
+directory (see README.md) and never needs sudo.
+
+Application code
+----------------
+The binaries are built from the workspace crates in this project
+layout: "desktop" (Rune user interface and the "rune-run" CLI binary
+in desktop/src/bin/rune-run.rs), "model" (request templates,
+variables, import/export), "transport" (HTTP(S) execution),
+"storage" (local workspace database and credential-store adapter)
+and "protocol-client" (ephemeral WebSocket and gRPC sessions for the
+desktop Protocols dialog). This source snapshot does not contain a
+top-level LICENSE file for the application itself, so
+no licence for the application code is asserted by this notice; consult
+the project's distribution terms where you obtained the source.
+
+Third-party software
+--------------------
+The binaries statically include Rust crates and, through the Rune
+theme, the Inter and IBM Plex Mono fonts (desktop app).
+THIRD_PARTY_LICENSES.txt in this archive is a summary generated at
+packaging time from
+"cargo metadata --locked" (filtered to x86_64-unknown-linux-gnu). For
+each crate it lists the name, version, SPDX licence expression reported
+by cargo, source and repository where available. It covers every
+workspace crate — "desktop", "model", "transport", "storage" and
+"protocol-client" (marked [workspace]) — and every dependency,
+including the crates only "protocol-client" pulls in (for example
+tonic, prost/prost-reflect/protox and tokio-tungstenite, reported by
+cargo like any other crate). It is an index, not a reproduction of
+the full licence texts: the full texts remain those published
+upstream for each crate (see the repository URLs listed).
+
+Examples from that summary: the Rune framework crates are reported by
+cargo as MIT-licensed; reqwest as "MIT OR Apache-2.0"; rusqlite and
+tokio as MIT. Where a crate derives its licence differently upstream,
+its cargo-reported SPDX expression in THIRD_PARTY_LICENSES.txt prevails
+for identification purposes.
+
+Fonts: Inter and IBM Plex Mono are bundled with the application through
+rune-theme-opencode and are not installed system-wide by this package.
+Their upstream terms are the SIL Open Font License 1.1; see the font
+package's own notices in the upstream Rune distribution.
+
+Icon
+----
+packaging/rune-api-client.svg is Aether's original Port artwork: a
+squared lowercase "a" with a central pixel on a dark rounded square.
+It is not copied from an upstream icon set.
+
+Local data and secrets
+----------------------
+Application data (workspace database "workspace.sqlite3" and its lock
+file, plus any additional workspaces under "workspaces/" listed in
+"workspaces.json") lives in the user's data directory — by default
+"$XDG_DATA_HOME/rune-api" or "~/.local/share/rune-api", overridable with
+RUNE_API_DATA_DIR. Uninstalling retains that directory unless explicitly
+run with --purge-data. The "rune-run" CLI creates no such data: it
+reads only the collection/dataset files named on its command line,
+never opens the workspace database or keyring, and prints a JSON
+report (without bodies, headers, or URLs) to stdout. Secrets marked
+for credential storage are kept by the operating system's Secret
+Service keyring (label "Aether API Client",
+attributes application=rune-api) rather than in the database file; the
+uninstall script does not enumerate or delete keyring entries. See
+README.md ("Uninstall") and DEPENDENCIES.md in this archive.

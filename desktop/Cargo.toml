@@ -1,0 +1,27 @@
+[package]
+name = "desktop"
+version = "0.1.0"
+edition = "2024"
+publish = false
+default-run = "desktop"
+
+[dependencies]
+roxmltree = "0.21"
+protocol-client = { path = "../protocol-client" }
+url = "2"
+base64 = "0.22"
+ring = "0.17"
+serde = {version="1",features=["derive"]}
+rune = { git = "https://github.com/anomalyco/rune", rev = "0d44733ce9b0e345f991afca745373a445ff5479", default-features = false, features = ["png", "svg", "wayland-csd-title", "x11", "accessibility", "dbus"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "0d44733ce9b0e345f991afca745373a445ff5479", default-features = false, features = ["code-editor"] }
+rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "0d44733ce9b0e345f991afca745373a445ff5479" }
+serde_json = "1"
+tempfile = "3"
+model = { path = "../model" }
+storage = { path = "../storage" }
+transport = { path = "../transport" }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+
+[[bin]]
+name = "design-demo"
+path = "src/demo/main.rs"

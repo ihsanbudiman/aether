@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" role="img" aria-label="Aether — Port">
+  <title>Aether — Port</title>
+  <desc>A squared lowercase a with a pixel at its center.</desc>
+  <rect width="128" height="128" rx="26" fill="#171717"/>
+  <path fill="#f4f4f4" fill-rule="evenodd" d="M26 26H102V102H82V46H46V82H70V102H26ZM58 58H70V70H58Z"/>
+</svg>

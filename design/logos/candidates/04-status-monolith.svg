@@ -1,0 +1,87 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <radialGradient id="canvasBg" cx="50%" cy="42%" r="68%">
+      <stop offset="0%" stop-color="#141418"/>
+      <stop offset="100%" stop-color="#0b0b0d"/>
+    </radialGradient>
+    <linearGradient id="tileRim" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.30"/>
+      <stop offset="32%" stop-color="#ffffff" stop-opacity="0.10"/>
+      <stop offset="70%" stop-color="#ffffff" stop-opacity="0.03"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.12"/>
+    </linearGradient>
+    <linearGradient id="topSheen" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.08"/>
+      <stop offset="35%" stop-color="#ffffff" stop-opacity="0.0"/>
+    </linearGradient>
+    <filter id="tileShadow" x="-18%" y="-14%" width="136%" height="142%">
+      <feDropShadow dx="0" dy="26" stdDeviation="24" flood-color="#000000" flood-opacity="0.78"/>
+      <feDropShadow dx="0" dy="6" stdDeviation="6" flood-color="#000000" flood-opacity="0.55"/>
+    </filter>
+    <filter id="glyphShadow" x="-25%" y="-25%" width="150%" height="150%">
+      <feDropShadow dx="0" dy="14" stdDeviation="12" flood-color="#000000" flood-opacity="0.65"/>
+    </filter>
+    <clipPath id="tileClip">
+      <rect x="196" y="196" width="632" height="632" rx="142"/>
+    </clipPath>
+    
+    <linearGradient id="bg04" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#222326"/>
+      <stop offset="55%" stop-color="#17171a"/>
+      <stop offset="100%" stop-color="#101012"/>
+    </linearGradient>
+    <linearGradient id="metalA04" x1="15%" y1="0%" x2="85%" y2="100%">
+      <stop offset="0%" stop-color="#fafafa"/>
+      <stop offset="55%" stop-color="#e4e6eb"/>
+      <stop offset="100%" stop-color="#bfc4ce"/>
+    </linearGradient>
+    <radialGradient id="ledHalo04" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#34d399" stop-opacity="0.72"/>
+      <stop offset="40%" stop-color="#10b981" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#10b981" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="ledCore04" cx="38%" cy="34%" r="62%">
+      <stop offset="0%" stop-color="#d1fae5"/>
+      <stop offset="42%" stop-color="#34d399"/>
+      <stop offset="100%" stop-color="#059669"/>
+    </radialGradient>
+    
+  </defs>
+
+  <!-- Studio backdrop -->
+  <rect width="1024" height="1024" fill="url(#canvasBg)"/>
+
+  <!-- Squircle body with studio shadow -->
+  <g filter="url(#tileShadow)">
+    <rect x="196" y="196" width="632" height="632" rx="142" fill="url(#bg04)"/>
+  </g>
+
+  <!-- Clipped interior content -->
+  <g clip-path="url(#tileClip)">
+    <rect x="196" y="196" width="632" height="632" rx="142" fill="url(#topSheen)"/>
+    
+    <!-- Subtle machined inner hardware bezel -->
+    <rect x="226" y="226" width="572" height="572" rx="116" fill="none" stroke="#ffffff" stroke-opacity="0.05" stroke-width="2"/>
+    <rect x="228" y="228" width="568" height="568" rx="114" fill="none" stroke="#000000" stroke-opacity="0.45" stroke-width="2"/>
+    
+    
+    <!-- Emerald ambient bounce inside the arch -->
+    <circle cx="512" cy="634" r="140" fill="url(#ledHalo04)"/>
+
+    <!-- Architectural A portal mark -->
+    <g filter="url(#glyphShadow)">
+      <path d="M466 322 H558 L704 686 H616 L512 414 L408 686 H320 Z" fill="url(#metalA04)"/>
+      <!-- Crisp top edge highlight on the A -->
+      <path d="M467 324 H557 L701 684 H692 L554 331 H470 L332 684 H323 Z" fill="#ffffff" fill-opacity="0.35"/>
+    </g>
+
+    <!-- Recessed hardware LED bezel + glowing 200 OK emerald dot -->
+    <circle cx="512" cy="634" r="40" fill="#0d0e10" stroke="#ffffff" stroke-opacity="0.10" stroke-width="2.5"/>
+    <circle cx="512" cy="634" r="28" fill="url(#ledCore04)"/>
+    <ellipse cx="504" cy="624" rx="9" ry="6" fill="#ffffff" fill-opacity="0.72" transform="rotate(-25 504 624)"/>
+    
+  </g>
+
+  <!-- Crisp specular bevel stroke -->
+  <rect x="197.5" y="197.5" width="629" height="629" rx="140.5" fill="none" stroke="url(#tileRim)" stroke-width="3"/>
+</svg>
