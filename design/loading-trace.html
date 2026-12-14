@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Aether · Trace</title>
+<style>
+  body { margin: 0; font: 14px Inter, -apple-system, system-ui, sans-serif; }
+  main, .request, button { display: flex; align-items: center; justify-content: center; }
+  main {
+    min-height: 126px; padding: 16px; box-sizing: border-box;
+    background: #0e0e10; color: #f4f4f5; border-radius: var(--radius, 8px);
+    flex-wrap: wrap; gap: 10px;
+  }
+  .request { gap: 10px; font-weight: 600; letter-spacing: -.2px; }
+  time { font-size: 13px; font-weight: 500; color: #bbbbc4; font-variant-numeric: tabular-nums; }
+  button {
+    position: relative; margin-left: 17px; gap: 8px; height: 32px; padding: 0 9px;
+    border: 0; border-radius: 6px; color: #dedee2; background: transparent;
+    cursor: pointer; font: 500 13px Inter, -apple-system, system-ui, sans-serif;
+  }
+  button::before { content: ''; position: absolute; left: -11px; width: 1px; height: 16px; background: #353539; }
+  button:hover { background: #242427; }
+  button:focus-visible { outline: 2px solid #e4e4e7; }
+  kbd {
+    padding: 0 5px; line-height: 16px; font: 500 11px/16px Inter, -apple-system, system-ui, sans-serif;
+    background: #232326; border: 1px solid #414148; border-radius: 4px; color: #bbbbc4;
+  }
+  @media (max-width: 380px) {
+    main { flex-direction: column; }
+    button { margin: 0; }
+    button::before { display: none; }
+  }
+  svg { color: #e4e4e7; }
+  .frame { opacity: .3; }
+  .trail { animation: draw 2s cubic-bezier(.48,.06,.42,.95) -.87s infinite; }
+  @keyframes draw {
+    0% { stroke-dasharray: 0 120; stroke-dashoffset: 0; }
+    50% { stroke-dasharray: 60 120; stroke-dashoffset: 0; }
+    100% { stroke-dasharray: 60 120; stroke-dashoffset: -60; }
+  }
+  .core { animation: blink 2s ease-in-out -.87s infinite; }
+  @keyframes blink { 0%, 100% { opacity: 1; } 50% { opacity: .32; } }
+  @media (prefers-reduced-motion: reduce) { .trail, .core { animation: none; } }
+  .stopped svg, .stopped kbd { display: none; }
+</style>
+</head>
+<body>
+<main>
+  <div class="request">
+    <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+      <path class="frame" d="M2 2H22V22H18V6H6V18H14V22H2Z"/>
+      <path class="core" d="M10 10H14V14H10Z"/>
+      <path class="trail" d="M14 20H4V4H20V22" fill="none" stroke="currentColor" stroke-width="4"/>
+    </svg>
+    <span role="status">Waiting for response</span>
+    <time>00:00</time>
+  </div>
+  <button><span>Cancel</span><kbd>Esc</kbd></button>
+</main>
+<script>
+  const main = document.querySelector('main');
+  const button = document.querySelector('button');
+  const clock = document.querySelector('time');
+  let started = performance.now();
+  function tick() {
+    const seconds = Math.floor((performance.now() - started) / 1000);
+    clock.textContent = [Math.floor(seconds / 60), seconds % 60].map(n => String(n).padStart(2, '0')).join(':');
+  }
+  let timer = setInterval(tick, 1000);
+  button.onclick = () => {
+    const stopped = main.classList.toggle('stopped');
+    document.querySelector('[role=status]').textContent = stopped ? 'Request cancelled' : 'Waiting for response';
+    button.firstElementChild.textContent = stopped ? 'Replay' : 'Cancel';
+    if (stopped) {
+      clearInterval(timer);
+      tick();
+    } else {
+      started = performance.now();
+      tick();
+      timer = setInterval(tick, 1000);
+    }
+  };
+  document.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && !main.classList.contains('stopped')) button.click();
+  });
+</script>
+</body>
+</html>

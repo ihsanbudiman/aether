@@ -56,7 +56,13 @@ pub struct Options {
     cache: PreviewCache,
 }
 
-pub fn result(s: &crate::State, overlays: &mut Vec<El>, available: f32, missing: &[String]) -> El {
+pub fn result(
+    s: &State,
+    cx: &rune::Cx<State>,
+    overlays: &mut Vec<El>,
+    available: f32,
+    missing: &[String],
+) -> El {
     let t = s.tab();
     if t.response.is_none()
         && let Some(Media::Events(events)) = &t.media
@@ -96,8 +102,8 @@ pub fn result(s: &crate::State, overlays: &mut Vec<El>, available: f32, missing:
             .child(bar.child(expand_toggle(t.pane == crate::state::Pane::Response)))
             .child(events.view(&t.viewer, available < 670., t.running.is_some()));
     }
-    if t.running.is_some() {
-        return pending(s);
+    if let Some(run) = &t.running {
+        return pending(cx, &t.sent_as, run.started.elapsed());
     }
     if !t.error.is_empty() {
         return failed(s);
@@ -1000,21 +1006,19 @@ fn filter_toggle(open: bool, xml: bool, compact: bool) -> El {
 
 /// Send while idle, cancel while running: `State::send` toggles.
 fn cancel_button() -> El {
-    line(10.)
-        .size(96., 34.)
-        .radius(7.)
-        .justify_center()
-        .border(1., rgb(OUTLINE))
-        .border_layout()
-        .fill(rgb(RAISED))
+    line(8.)
+        .h(32.)
+        .px(9.)
+        .radius(6.)
+        .hover_fill(rgb(HOVER))
         .role("button")
+        .label("Cancel pending request")
         .focusable(true)
+        .focus_ring(2., -1., rgb(PRIMARY))
         .press_on_return()
-        .on_press(|s: &mut State| {
-            s.send();
-        })
-        .child(el().size(10., 10.).radius(2.).fill(rgb(INK)))
-        .child(caption("Cancel", 13., 600., INK))
+        .on_press(State::send)
+        .child(caption("Cancel", 13., 500., SOFT))
+        .child(keycap("Esc"))
 }
 
 // ---------------------------------------------------------------------------
@@ -1881,44 +1885,34 @@ fn panel(s: &State, r: &transport::Response) -> El {
 // Pending, error and empty states.
 // ---------------------------------------------------------------------------
 
-fn pending(s: &State) -> El {
-    let t = s.tab();
-    const BARS: [(f32, f32); 7] = [
-        (8.0, 0.3),
-        (14.0, 0.4),
-        (24.0, 0.8),
-        (31.0, 1.0),
-        (18.0, 0.6),
-        (11.0, 0.45),
-        (7.0, 0.3),
-    ];
-    let loader = row().h(32.).gap(4.).center_y().children(
-        BARS.iter()
-            .map(|&(h, o)| el().w(4.).h(h).radius(1.).fill(rgb(PRIMARY)).opacity(o)),
-    );
-    let right = line(8.).children([icon("clock", 14., MUT), label("Sending", 12., MUT)]);
-    let mut center = col()
+fn pending(cx: &rune::Cx<State>, sent_as: &str, elapsed: std::time::Duration) -> El {
+    // Rune animates the icon independently. Only refresh the clock on whole seconds.
+    let seconds = elapsed.as_secs();
+    let next = std::time::Duration::from_secs(seconds + 1) - elapsed;
+    cx.wake_at_wall_time(cx.wall_time() + next);
+    let time = format!("{:02}:{:02}", seconds / 60, seconds % 60);
+    let context = label(sent_as, 12., MUT)
+        .max_w_frac(0.65)
+        .truncate_middle()
+        .help(sent_as);
+    let loader = icon("logo-trace", 22., PRIMARY)
+        .icon_anim_fps(rune::Cycle::DISPLAY_RATE)
+        .role("progressbar")
+        .label("Waiting for response");
+    let center = line(10.)
         .grow(1.)
         .min_h(0.)
         .w_full()
-        .gap(7.)
-        .center()
+        .justify_center()
         .child(loader)
-        .child(bold("Waiting for a response", 15., INK));
-    if !t.sent_as.is_empty() {
-        center = center.child(
-            label(&t.sent_as, 13., MUT)
-                .max_w_frac(0.9)
-                .truncate_middle()
-                .help(&t.sent_as),
-        );
-    }
-    // While running, send() cancels (see State::send).
-    center = center.child(cancel_button());
+        .child(bold("Waiting for response", 14., INK))
+        .child(label(&time, 13., MUT))
+        .child(el().w(1.).h(16.).ml(6.).fill(rgb(EDGE)))
+        .child(cancel_button());
     col()
         .grow(1.)
         .min_h(0.)
-        .children([simple_head(right), center])
+        .children([simple_head(context), center])
 }
 
 fn failed(s: &State) -> El {

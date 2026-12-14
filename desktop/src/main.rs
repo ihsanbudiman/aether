@@ -188,7 +188,7 @@ fn workspace_view(s: &State, cx: &mut Cx<State>, system_dark: bool) -> El {
         }
         if tab.pane != state::Pane::Request {
             workspace = workspace.child(
-                viewer::result(s, &mut overlays, workspace_width, &missing).key(format!(
+                viewer::result(s, cx, &mut overlays, workspace_width, &missing).key(format!(
                     "result-{}-{}",
                     tab.id,
                     if tab.response.is_none() && matches!(tab.media, Some(viewer::Media::Events(_)))

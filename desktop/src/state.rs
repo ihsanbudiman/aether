@@ -17,7 +17,7 @@ mod workspaces;
 use std::{
     collections::HashSet,
     sync::mpsc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -139,6 +139,7 @@ struct PendingHttp {
     credential: Option<String>,
 }
 pub struct Run {
+    pub started: Instant,
     number: u64,
     cancel: Option<transport::Cancel>,
     pending: Option<PendingHttp>,
@@ -1096,6 +1097,7 @@ impl State {
         tab.viewer = Default::default();
         tab.viewer.mode = format;
         tab.running = Some(Run {
+            started: Instant::now(),
             download,
             variables: vars,
             draft: tab.request.clone(),

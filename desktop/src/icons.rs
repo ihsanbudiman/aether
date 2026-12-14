@@ -32,6 +32,21 @@ pub fn glyph(name: &str) -> &'static Icon {
             view: 24.0,
             body: r#"<path fill="currentColor" fill-rule="evenodd" d="M2 2H22V22H18V6H6V18H14V22H2ZM10 10H14V14H10Z"/>"#,
         },
+        "logo-trace" => &Icon {
+            name: "workspace/logo-trace",
+            view: 24.0,
+            // One dash spans the open frame. Start with the full outline for reduced motion.
+            body: r#"<path d="M2 2H22V22H18V6H6V18H14V22H2Z" fill="currentColor" opacity=".3"/>
+                <path d="M14 20H4V4H20V22" fill="none" stroke="currentColor" stroke-width="4"
+                      stroke-linejoin="miter" pathLength="1" stroke-dasharray="1">
+                    <animate attributeName="stroke-dashoffset" values="0;-1;-2" dur="2s"
+                             calcMode="spline" keySplines=".48 .06 .42 .95;.48 .06 .42 .95" repeatCount="indefinite"/>
+                </path>
+                <path d="M10 10H14V14H10Z" fill="currentColor">
+                    <animate attributeName="opacity" values=".32;1;.32" dur="2s"
+                             calcMode="spline" keySplines=".42 0 .58 1;.42 0 .58 1" repeatCount="indefinite"/>
+                </path>"#,
+        },
         "panel" => outline!("panel", "M3 4h18v16H3z M9 4v16", "1.65"),
         "right" => outline!("right", "M3 4h18v16H3z M15 4v16", "1.65"),
         "up" => outline!("up", "m6 15 6-6 6 6", "1.65"),
@@ -117,4 +132,31 @@ pub fn glyph(name: &str) -> &'static Icon {
         "terminal" => outline!("terminal", "M3 4h18v16H3ZM7 9l3 3-3 3m6 0h4", "1.65"),
         _ => panic!("unknown icon {name}"),
     }
+}
+
+#[test]
+fn logo_trace_sweeps_around_the_frame_and_loops_without_a_jump() {
+    use rune::text::{ATLAS_SIZE, Facing, TextSystem};
+
+    let mut text = TextSystem::default();
+    let logo = glyph("logo-trace");
+    assert_eq!(text.icon_kind(logo), rune::text::IconKind::AnimatedMono);
+    let mut sample = |seconds| {
+        let quad = text
+            .animated_icon_quad(logo, (24, 24.), [0., 0.], Facing::Upright, seconds, 0., 1)
+            .unwrap()
+            .quad;
+        let [x, y] = quad.atlas_uv();
+        let row = (y as usize + 12) * ATLAS_SIZE as usize + x as usize;
+        let pixels = text.atlas.page_data(quad.atlas_page()).unwrap();
+        [pixels[row + 4], pixels[row + 12], pixels[row + 20]]
+    };
+    let start = sample(0.);
+    let [left, _, right] = sample(0.5);
+    assert!(left < right, "the left edge fades first");
+    let dim = sample(1.);
+    assert!(dim[0] > 0 && dim[0] < start[0] && dim[1] > start[1]);
+    let [left, _, right] = sample(1.5);
+    assert!(left > right, "the left edge lights up first");
+    assert_eq!(sample(2.), start);
 }

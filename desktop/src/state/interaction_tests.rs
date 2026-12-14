@@ -167,10 +167,10 @@ fn compact_split_keeps_jsonpath_and_find_results_readable() {
     assert!(rect[3] >= 26., "No readable line at {rect:?}");
 }
 
-fn expanded_stream() -> rune::Runtime<State> {
+fn pending_request() -> State {
     let mut s = workspace();
-    let t = s.tab_mut();
-    t.running = Some(Run {
+    s.tab_mut().running = Some(Run {
+        started: Instant::now(),
         number: 1,
         cancel: None,
         pending: None,
@@ -180,6 +180,43 @@ fn expanded_stream() -> rune::Runtime<State> {
         draft: Default::default(),
         variables: Default::default(),
     });
+    s
+}
+
+#[test]
+fn pending_request_shows_elapsed_time_and_can_be_cancelled_in_a_small_pane() {
+    let mut s = pending_request();
+    s.tab_mut().sent_as = format!("POST · {}", "Long environment ".repeat(20));
+    s.tab_mut().running.as_mut().unwrap().started -= std::time::Duration::from_secs(65);
+    let mut rt = runtime(s);
+    rt.set_viewport((760., 540.), 1.);
+    rt.frame(1. / 60.);
+    let trace = rt
+        .find_by_role("progressbar", "Waiting for response")
+        .unwrap();
+    assert_eq!(trace.rect[2..], [22., 22.]);
+    // The clock must keep ticking even when reduced motion stops the trace.
+    assert!(rt.elements().iter().any(|e| {
+        e.text
+            .as_deref()
+            .is_some_and(|text| text.starts_with("01:"))
+    }));
+    assert!(rt.next_wake().unwrap() <= std::time::Duration::from_secs(1));
+    rt.click_by_role("button", "Cancel pending request");
+    assert!(rt.state.tab().running.is_none());
+    assert_eq!(rt.state.tab().error, "Request cancelled.");
+    rt.settle_all();
+    rt.frame(1. / 60.);
+    assert!(
+        !rt.elements()
+            .iter()
+            .any(|e| e.text.as_deref() == Some("Waiting for response"))
+    );
+}
+
+fn expanded_stream() -> rune::Runtime<State> {
+    let mut s = pending_request();
+    let t = s.tab_mut();
     Events::batch(
         (0..500)
             .map(|i| transport::ServerEvent {
