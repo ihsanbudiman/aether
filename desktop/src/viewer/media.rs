@@ -1,8 +1,10 @@
 //! Passive previews only. Decode once on the completion worker, not while drawing.
+use super::events::Events;
 use crate::ui::*;
 use rune::{Pixels, SurfaceFit};
 
 pub enum Media {
+    Events(Events),
     Image(Pixels),
     Table(Vec<Vec<String>>),
     Fallback(&'static str),
@@ -17,13 +19,15 @@ impl Media {
     }
     pub fn title(&self) -> Option<&'static str> {
         match self {
+            Self::Events(_) => Some("Events"),
             Self::Image(_) => Some("PNG"),
             Self::Table(_) => Some("CSV"),
             Self::Fallback(_) => None,
         }
     }
-    pub fn view(&self) -> El {
+    pub(super) fn view(&self, options: &super::Options, compact: bool) -> El {
         match self {
+            Self::Events(events) => events.view(options, compact, false),
             Self::Image(pixels) => el()
                 .grow(1.)
                 .min_h(0.)

@@ -269,6 +269,39 @@ fn status(e: Status) -> String {
     )
 }
 
+// Stop pretty-printing once the preview is full. A repeated field can expand
+// far beyond the wire size when rendered as indented JSON.
+fn preview(message: &DynamicMessage) -> Result<String> {
+    struct Limited(Vec<u8>);
+
+    impl std::io::Write for Limited {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let len = bytes.len().min(MAX_EVENT - self.0.len());
+            self.0.extend_from_slice(&bytes[..len]);
+            Ok(len)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut buf = Limited(Vec::new());
+    let error = "Cannot render this response as JSON.";
+    match serde_json::to_writer_pretty(&mut buf, message) {
+        Ok(()) => String::from_utf8(buf.0).map_err(|_| error.into()),
+        Err(e) if e.io_error_kind() == Some(std::io::ErrorKind::WriteZero) => {
+            if let Err(e) = std::str::from_utf8(&buf.0) {
+                buf.0.truncate(e.valid_up_to());
+            }
+            let mut text = String::from_utf8(buf.0).map_err(|_| error)?;
+            text.push_str(TRUNCATED);
+            text.shrink_to_fit();
+            Ok(text)
+        }
+        Err(_) => Err(error.into()),
+    }
+}
+
 async fn invoke(
     channel: Channel,
     meta: MetadataMap,
@@ -286,6 +319,7 @@ async fn invoke(
         .max_encoding_message_size(MAX_MESSAGE);
     client.ready().await.map_err(|_| "Channel not ready.")?;
     let streaming = method.can_send_more();
+    let single_response = !method.0.is_server_streaming();
     let descriptor = method.0.output();
     let (out, messages) = mpsc::channel(4);
     out.send(first).await.map_err(|_| "Cannot start stream.")?;
@@ -328,15 +362,21 @@ async fn invoke(
         let mut count = 0;
         while let Some(msg) = responses.message().await.map_err(status)? {
             count += 1;
-            let text = serde_json::to_string_pretty(&msg)
-                .map_err(|_| "Cannot render this response as JSON.")?;
-            let _ = tx.send(Event::Message(clip(text))).await;
+            if single_response && count > 1 {
+                return Err(
+                    "Received multiple responses. Check the selected method’s schema.".into(),
+                );
+            }
+            let _ = tx.send(Event::Message(preview(&msg)?)).await;
         }
         if let Some(trailers) = responses.trailers().await.map_err(status)? {
             let trailers = metadata(trailers);
             if !trailers.is_empty() {
                 let _ = tx.send(Event::Info(format!("Trailers\n{trailers}"))).await;
             }
+        }
+        if single_response && count == 0 {
+            return Err("Expected one gRPC response, but the server sent none.".into());
         }
         Ok(format!("OK · {count} received"))
     };
@@ -394,6 +434,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bounded_json_matches_the_full_render_at_utf8_boundaries() {
+        let pool = DescriptorPool::decode(tonic_health::pb::FILE_DESCRIPTOR_SET).unwrap();
+        let descriptor = pool
+            .get_message_by_name("grpc.health.v1.HealthCheckRequest")
+            .unwrap();
+        for size in [
+            3,
+            MAX_EVENT - 21,
+            MAX_EVENT - 17,
+            MAX_EVENT - 16,
+            2 * MAX_EVENT,
+        ] {
+            let mut msg = DynamicMessage::new(descriptor.clone());
+            let value = format!("{}🧪", "a".repeat(size));
+            msg.set_field_by_name("service", prost_reflect::Value::String(value));
+            assert_eq!(
+                preview(&msg).unwrap(),
+                clip(serde_json::to_string_pretty(&msg).unwrap())
+            );
+        }
+    }
+
+    #[test]
     fn grpc_addresses_preserve_transport_and_reject_invalid_authorities() {
         for (input, expected) in [
             (" localhost:50051 ", "http://localhost:50051/"),
@@ -424,6 +487,15 @@ mod tests {
 
     #[tokio::test]
     async fn interactive_stream_rejects_bad_message_then_half_closes() {
+        exercise_stream(true).await;
+    }
+
+    #[tokio::test]
+    async fn client_stream_rejects_multiple_responses_for_a_single_result() {
+        exercise_stream(false).await;
+    }
+
+    async fn exercise_stream(server_streaming: bool) {
         // Reflection itself is a real bidirectional gRPC method. Use its
         // descriptor as a fixture without exposing internal RPCs in the UI.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -436,8 +508,13 @@ mod tests {
                 .add_service(reflection)
                 .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
         );
-        let descriptor =
-            DescriptorPool::decode(tonic_reflection::pb::v1::FILE_DESCRIPTOR_SET).unwrap();
+        let mut schema = prost_reflect::prost_types::FileDescriptorSet::decode(
+            tonic_reflection::pb::v1::FILE_DESCRIPTOR_SET,
+        )
+        .unwrap();
+        // A mismatched local schema can declare a single reply for a streaming server.
+        schema.file[0].service[0].method[0].server_streaming = Some(server_streaming);
+        let descriptor = DescriptorPool::from_file_descriptor_set(schema).unwrap();
         let method = Method(
             descriptor
                 .get_service_by_name("grpc.reflection.v1.ServerReflection")
@@ -446,7 +523,7 @@ mod tests {
                 .next()
                 .unwrap(),
         );
-        assert_eq!(method.mode(), "Bidirectional");
+        assert!(method.can_send_more());
         let json = r#"{"listServices":""}"#;
         let job = Job::Invoke {
             endpoint,
@@ -466,6 +543,11 @@ mod tests {
         let result = tokio::time::timeout(deadline, run(job, deadline, rx, &tx))
             .await
             .unwrap();
+        if !server_streaming {
+            assert!(result.unwrap_err().contains("multiple responses"));
+            server.abort();
+            return;
+        }
         assert_eq!(result.unwrap(), "OK · 2 received");
         let mut invalid = 0;
         let mut received = 0;

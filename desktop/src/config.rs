@@ -252,7 +252,7 @@ pub fn page(s: &State, c: &Config, overlays: &mut Vec<El>) -> El {
             move |s| s.export_collection(&export_path),
         ))
         .child(action(
-            button("Save", Some("save")).help("Save changes  Ctrl+S"),
+            button("Save", Some("save")).help(key_hint!("Save changes  ", "S")),
             "Save changes",
             |s| {
                 s.save_config();
@@ -443,9 +443,13 @@ fn variables(s: &State, c: &Config) -> El {
         let k = fields::input(s, &format!("cv-name-{i}"), name, "Name", move |s, v| {
             s.config_mut().details.variables[i].0 = v
         });
-        let v = fields::input(s, &format!("cv-value-{i}"), value, "Value", move |s, v| {
-            s.config_mut().details.variables[i].1 = v
-        });
+        let key = format!("cv-value-{i}");
+        let change = move |s: &mut State, v| s.config_mut().details.variables[i].1 = v;
+        let v = if model::sensitive(name) {
+            fields::secret(s, &key, value, "Value", change)
+        } else {
+            fields::input(s, &key, value, "Value", change)
+        };
         body = body.child(
             line(8.)
                 .key(format!("cv-row-{i}"))
@@ -475,4 +479,42 @@ fn variables(s: &State, c: &Config) -> El {
                 State::environments,
             )),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn credential_variable_is_masked_and_removal_preserves_the_next_row() {
+        let mut s = State::default();
+        s.new_tab();
+        s.open_config("My collection");
+        s.config_mut().section = Section::Variables;
+        s.config_mut().details.variables = vec![
+            ("api_token".into(), String::new()),
+            ("region".into(), "east".into()),
+        ];
+        let mut rt = crate::settings::test_runtime(s, (760., 540.));
+        rt.click("cv-value-0");
+        rt.paste("synthetic-credential");
+        rt.frame(1. / 60.);
+        assert!(
+            !rt.accessibility_json()
+                .to_string()
+                .contains("synthetic-credential")
+        );
+        rt.click_by_role("button", "Save changes");
+        assert!(!rt.state.ws.folder_details.contains_key("My collection"));
+        let remove = rt.find_all_by_role("button", "Remove variable");
+        rt.click(&remove[0].path);
+        rt.click("cv-value-0");
+        rt.paste("x");
+        rt.frame(1. / 60.);
+        rt.click_by_role("button", "Save changes");
+        let vars = rt.state.ws.vars_for("My collection/sub");
+        assert!(!vars.contains_key("api_token"));
+        assert_eq!(vars["region"].replace('x', ""), "east");
+        assert_eq!(vars["region"].len(), 5);
+    }
 }

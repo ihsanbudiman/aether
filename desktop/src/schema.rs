@@ -150,11 +150,8 @@ fn parse(body: &str) -> Result<Schema, &'static str> {
 
 // Follow selection sets while ignoring argument objects, strings and comments.
 fn context<'a>(schema: &'a Schema, text: &str) -> Option<&'a str> {
-    let root = if text.trim_start().starts_with("mutation") {
-        &schema.mutation
-    } else {
-        &schema.query
-    };
+    let mut root = &schema.query;
+    let mut directive = false;
     let mut stack = Vec::new();
     let mut token = "";
     let mut parens = 0usize;
@@ -178,6 +175,7 @@ fn context<'a>(schema: &'a Schema, text: &str) -> Option<&'a str> {
             '(' => parens += 1,
             ')' => parens = parens.saturating_sub(1),
             _ if parens > 0 => (),
+            '@' => directive = true,
             '{' => {
                 if stack.len() >= 64 {
                     return None;
@@ -198,6 +196,9 @@ fn context<'a>(schema: &'a Schema, text: &str) -> Option<&'a str> {
             }
             '}' => {
                 stack.pop()?;
+                if stack.is_empty() {
+                    root = &schema.query;
+                }
                 token = "";
             }
             c if c == '_' || c.is_ascii_alphabetic() => {
@@ -207,7 +208,17 @@ fn context<'a>(schema: &'a Schema, text: &str) -> Option<&'a str> {
                 {
                     chars.next();
                 }
-                token = &text[at..chars.peek().map_or(text.len(), |p| p.0)];
+                // The directive name must not replace its field as the owner
+                // of the following selection set.
+                if directive {
+                    directive = false;
+                    continue;
+                }
+                let name = &text[at..chars.peek().map_or(text.len(), |p| p.0)];
+                if stack.is_empty() && token.is_empty() && name == "mutation" {
+                    root = &schema.mutation;
+                }
+                token = name;
             }
             _ => (),
         }

@@ -146,6 +146,11 @@ if [ "$PURGE_DATA" -eq 1 ]; then
     if [ -e "$APP_DATA_DIR" ]; then
         # The override may point to a shared directory. Never delete unrelated files.
         [ ! -L "$APP_DATA_DIR" ] || die "refusing to purge through a symlink"
+        # Match the application's registry → workspace lock order. The list
+        # must not change between enumerating workspaces and clearing them.
+        [ ! -L "$APP_DATA_DIR/workspaces.lock" ] || die "refusing to follow a registry lock symlink"
+        exec {registry_fd}>>"$APP_DATA_DIR/workspaces.lock"
+        flock -n "$registry_fd" || die "close Aether API Client before purging data"
         # The default workspace lives in the data directory itself; others in
         # workspaces/<id>/. Lock every one before deleting any of them.
         workspace_dirs=("$APP_DATA_DIR")
@@ -157,6 +162,7 @@ if [ "$PURGE_DATA" -eq 1 ]; then
             done
         fi
         for dir in "${workspace_dirs[@]}"; do
+            [ ! -L "$dir/workspace.lock" ] || die "refusing to follow a workspace lock symlink"
             if [ -f "$dir/workspace.lock" ]; then
                 # Each lock stays held on its own descriptor until exit.
                 exec {lock_fd}>>"$dir/workspace.lock"
@@ -164,6 +170,13 @@ if [ "$PURGE_DATA" -eq 1 ]; then
             fi
         done
         for dir in "${workspace_dirs[@]}"; do
+            if [ -d "$dir/examples" ] && [ ! -L "$dir/examples" ]; then
+                for example in "$dir"/examples/*.rune-example; do
+                    [ -f "$example" ] && [ ! -L "$example" ] || continue
+                    rm -f -- "$example"
+                done
+                rmdir -- "$dir/examples" 2>/dev/null || true
+            fi
             for file in workspace.sqlite3 workspace.sqlite3-journal workspace.sqlite3-wal workspace.sqlite3-shm workspace.lock; do
                 rm -f -- "$dir/$file"
             done
@@ -171,8 +184,9 @@ if [ "$PURGE_DATA" -eq 1 ]; then
                 rmdir -- "$dir" 2>/dev/null || true
             fi
         done
-        rm -f -- "$APP_DATA_DIR/workspaces.json"
+        rm -f -- "$APP_DATA_DIR/workspaces.json" "$APP_DATA_DIR/appearance.json"
         rmdir -- "$APP_DATA_DIR/workspaces" 2>/dev/null || true
+        rm -f -- "$APP_DATA_DIR/workspaces.lock"
         rmdir -- "$APP_DATA_DIR" 2>/dev/null || true
         printf 'purged application data: %s\n' "$APP_DATA_DIR"
     else

@@ -18,7 +18,7 @@ pub(super) fn build(
     }
     let resolve = |text: &str| expand(text, vars);
     let method = Method::from_bytes(draft.method.as_bytes()).map_err(|_| "Invalid HTTP method.")?;
-    let address = resolve(draft.url.trim())?;
+    let address = model::expand_url(draft.url.trim(), vars)?;
     let mut url = Url::parse(&address).map_err(|_| "Enter a complete HTTP or HTTPS URL.")?;
     if !matches!(url.scheme(), "http" | "https")
         || !url.has_host()

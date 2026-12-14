@@ -108,7 +108,7 @@ rune-run [OPTIONS] <COLLECTION>
 
 | Option | Meaning |
 | --- | --- |
-| `--data <FILE>`, `--dataset <FILE>` | JSON array of objects or UTF-8 CSV with a unique header row (up to 256 columns, 16 KiB per field, 500,000 cells including headers). One record per iteration. Scalar values become variables for that iteration and override collection variables of the same name. |
+| `--data <FILE>`, `--dataset <FILE>` | JSON array of objects with unique variable names per row or UTF-8 CSV with a unique header row (up to 256 columns, 16 KiB per field, 500,000 cells including headers). One record per iteration. Scalar values become variables for that iteration and override collection variables of the same name. |
 | `--iterations <N>` | Run the whole collection N times (`1`..=`10000`). Without a dataset this repeats the same run; with a dataset, iteration *i* uses dataset row *i* mod rows. Without `--iterations` and with a dataset, the collection runs once per row. |
 | `--timeout <SECONDS>` | Per-request timeout in seconds (`1`..=`86400`, default `30`). Overrides any per-request timeout. |
 | `--bail` | Stop the run after the first failed execution. |
@@ -137,9 +137,11 @@ Notes (all deliberate):
   collection variables honoured, and dataset values on top). It is
   not a dry/offline mode, and it needs network access to those
   endpoints when they are remote.
-- The JSON report never contains request or response bodies,
-  headers, or URLs (resolved or not), so credentials cannot leak
-  through it.
+- The JSON report omits request and response bodies, headers and URLs.
+  Keep credentials out of names and review reports before sharing.
+- JSON dataset keys are checked after decoding and trimming whitespace.
+  Duplicate keys stop the run before the first request. HTTP methods
+  preserve their case in the request and report.
 - Without `--expect-status`, any received HTTP status is reported but
   does not by itself fail the run. Transport errors, missing
   variables, and failed explicit assertions fail the execution.
@@ -149,7 +151,8 @@ Notes (all deliberate):
   collection and the optional dataset.
 - Requests that would touch local files beyond the collection/dataset
   inputs — binary or multipart file uploads, a proxy, a custom CA
-  bundle, or a client certificate — fail instead of reading them.
+  bundle, or a client certificate — fail before transmission. Disabled
+  multipart file fields are skipped. Enabled text fields still send.
 - `rune-run` is stateless: it does not open the workspace database,
   the keyring, or any file picker. Collection and dataset paths are
   plain command-line arguments, so no `zenity`/display is needed.
@@ -158,21 +161,17 @@ Notes (all deliberate):
 
 ## 3. Upgrade
 
-**Settings** shows the running version. In a full Linux release installed
-with this script, select **Enable auto-updates** to check immediately and
-on each desktop launch. You can also install with `./install.sh --auto-update`.
-The default for new installations is off. Reinstalling keeps your choice.
-**Disable auto-updates** stops future checks. **Update now** does a single
-check and installs any newer stable version without changing the preference.
+Open **Settings → Updates** to see the running version and the last check result.
+New packaged installations check GitHub Releases at startup and every 24 hours.
+The Linux installer keeps your previous choice on reinstall. Use `./install.sh --auto-update` to enable checks again.
+Turn off **Automatic updates** to stop future checks. **Check and update now** does a single check without changing this preference.
 
-Aether downloads a signed version and SHA-256 digest from
-[GitHub Releases](https://github.com/ihsanbudiman/aether/releases/latest)
-and verifies the Ed25519 signature against its embedded key. It only
-downloads a newer stable Linux x86_64 archive. After checking its digest
-it extracts the two executables and switches them together. Restart the
-desktop app to use the upgrade. Running sessions stay open. If a download
-or verification fails, the installed version stays available. See Settings
-for status. Source builds, manual copies and standalone CLI runs never check.
+Aether verifies the Ed25519 signature on the version and SHA-256 digest from
+[GitHub Releases](https://github.com/ihsanbudiman/aether/releases/latest).
+It only installs newer stable releases. Linux switches both executables together.
+On macOS and Windows, the desktop updates separately from the CLI. Keep the original app name and use a writable directory.
+Choose **Restart to update** or reopen the app later. Running sessions stay open.
+Source builds and standalone Linux copies only check on request. The CLI never checks.
 
 For a manual upgrade or to refresh launcher files, extract the new
 archive anywhere, enter it, and run `./install.sh`
@@ -199,11 +198,11 @@ To also delete the local application data, say so explicitly:
 ./uninstall.sh --purge-data
 ```
 
-`--purge-data` deletes the data directory described below. It does not
-enumerate or delete entries in the operating system's Secret Service
-keyring: secrets you saved are stored there under the label
-"Aether API Client". Remove those through your desktop keyring tool if
-you want them gone as well.
+Close all Aether instances before using `--purge-data`. The uninstaller
+checks the workspace list and writer locks before removing known databases,
+saved examples, workspace registrations and appearance preferences. It
+leaves unrelated files in place. Remove saved secrets separately through
+your desktop keyring tool under the label "Aether API Client".
 
 ## Data and secrets
 
@@ -217,8 +216,8 @@ you want them gone as well.
 
 ### When does anything contact the network?
 
-If you enable automatic updates, the desktop checks GitHub Releases at
-startup. **Update now** also contacts GitHub. These requests send no
+Packaged desktop apps check GitHub Releases at startup and every 24 hours unless you disable automatic updates.
+Manual checks also contact GitHub. These requests send no
 workspace data, cookies or API credentials. Other connections depend
 on your actions.
 

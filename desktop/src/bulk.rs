@@ -366,6 +366,23 @@ mod tests {
     }
 
     #[test]
+    fn templated_header_names_do_not_expose_literal_credentials_in_bulk() {
+        let mut s = state("http://localhost/");
+        s.tab_mut().request.headers.push(Row {
+            key: "{{header_name}}".into(),
+            value: "synthetic".into(),
+            enabled: true,
+            ..Default::default()
+        });
+        open(&mut s);
+        assert!(s.bulk.headers.is_empty());
+        s.bulk.headers = "X-Other: value".into();
+        apply(&mut s);
+        assert_eq!(s.tab().request.headers[0].value, "synthetic");
+        assert_eq!(s.tab().request.headers[1].value, "value");
+    }
+
+    #[test]
     fn generated_headers_mask_auth_and_respect_manual_overrides() {
         let r = Request {
             auth: Auth::Bearer,

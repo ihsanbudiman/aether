@@ -4,6 +4,19 @@ pub use rune::{El, col, el, row, spacer};
 
 use std::{cell::Cell, sync::OnceLock};
 
+/// Keep visible shortcut badges, accessibility labels and help in sync.
+macro_rules! key_hint {
+    ($keys:literal) => { $crate::ui::key_hint!("", $keys) };
+    ($before:literal, $keys:literal $(, $after:literal)? $(,)?) => {{
+        if cfg!(target_os = "macos") {
+            concat!($before, "Cmd+", $keys $(, $after)?)
+        } else {
+            concat!($before, "Ctrl+", $keys $(, $after)?)
+        }
+    }};
+}
+pub(crate) use key_hint;
+
 /// Semantic tokens carry both sRGB values until a Rune element is painted.
 /// A raw RGB integer cannot accidentally bypass appearance selection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -307,13 +320,17 @@ pub(crate) fn syntax(source: &str) -> Vec<ColorSpan> {
 }
 
 pub fn code(source: &str, gutter: f32) -> El {
+    let body = mono(source, 13., SOFT)
+        .color_spans_shared(syntax(source).into())
+        .selectable(true);
+    numbered(source, gutter, body)
+}
+
+pub fn numbered(source: &str, gutter: f32, body: El) -> El {
     let numbers = (1..=source.lines().count())
         .map(|i| format!("{i:>2}"))
         .collect::<Vec<_>>()
         .join("\n");
-    let body = mono(source, 13., SOFT)
-        .color_spans_shared(syntax(source).into())
-        .selectable(true);
     row().children([
         row()
             .w(gutter)

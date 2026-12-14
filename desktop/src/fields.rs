@@ -76,6 +76,22 @@ impl Fields {
             },
         );
     }
+
+    pub fn select_name(&mut self, tab: u64, key: &str, text: &str) {
+        let buffer = self
+            .buffers
+            .get_mut()
+            .entry((tab, key.into()))
+            .or_insert_with(|| Buffer {
+                edit: TextEdit::new(text),
+                mounted: true,
+            });
+        if buffer.edit.text != text {
+            buffer.edit = TextEdit::new(text);
+        }
+        buffer.edit.set_selection(0, text.len());
+    }
+
     pub fn clear(&mut self) {
         self.buffers.get_mut().clear();
         self.menu = None;
@@ -100,7 +116,7 @@ fn field(
     value: &str,
     placeholder: &str,
     kind: Kind,
-    change: impl Fn(&mut State, String) + 'static,
+    change: impl Fn(&mut State, String, &mut rune::Tx) + 'static,
 ) -> El {
     let id = (s.tab().id, key.to_owned());
     let secure = kind == Kind::Secret;
@@ -119,12 +135,11 @@ fn field(
         buffer.edit = new_edit();
     }
     buffer.mounted = true;
-    let height = if matches!(kind, Kind::Paragraph) {
-        19.
+    let style = if matches!(kind, Kind::Paragraph) {
+        crate::settings::editor_style(&s.ws.preferences)
     } else {
-        LINE_HEIGHT
+        TextStyle::new(13., 400.).mono().lh(LINE_HEIGHT)
     };
-    let style = TextStyle::new(13., 400.).mono().lh(height);
     let access = id.clone();
     let input = text_input(&buffer.edit, style)
         .key(key.to_owned())
@@ -147,7 +162,7 @@ fn field(
             {
                 let text = b.edit.text.clone();
                 tx.instant();
-                change(s, text);
+                change(s, text, tx);
             }
         });
     match kind {
@@ -162,6 +177,16 @@ fn field(
     }
 }
 
+pub fn input_tx(
+    s: &State,
+    key: &str,
+    value: &str,
+    placeholder: &str,
+    change: impl Fn(&mut State, String, &mut rune::Tx) + 'static,
+) -> El {
+    field(s, key, value, placeholder, Kind::Line, change)
+}
+
 pub fn input(
     s: &State,
     key: &str,
@@ -169,7 +194,9 @@ pub fn input(
     placeholder: &str,
     change: impl Fn(&mut State, String) + 'static,
 ) -> El {
-    field(s, key, value, placeholder, Kind::Line, change)
+    field(s, key, value, placeholder, Kind::Line, move |s, v, _| {
+        change(s, v)
+    })
 }
 
 pub fn secret(
@@ -179,7 +206,9 @@ pub fn secret(
     placeholder: &str,
     change: impl Fn(&mut State, String) + 'static,
 ) -> El {
-    field(s, key, value, placeholder, Kind::Secret, change)
+    field(s, key, value, placeholder, Kind::Secret, move |s, v, _| {
+        change(s, v)
+    })
 }
 
 pub fn multiline(
@@ -189,5 +218,12 @@ pub fn multiline(
     placeholder: &str,
     change: impl Fn(&mut State, String) + 'static,
 ) -> El {
-    field(s, key, value, placeholder, Kind::Paragraph, change)
+    field(
+        s,
+        key,
+        value,
+        placeholder,
+        Kind::Paragraph,
+        move |s, v, _| change(s, v),
+    )
 }

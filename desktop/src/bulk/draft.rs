@@ -65,11 +65,11 @@ fn substitute(url: &str, values: &[(String, String)]) -> Result<String, String> 
 // Never copy an existing masked credential to the plain text editor.
 // Protected rows remain in their original slots when other rows change.
 fn protected(row: &Row) -> bool {
-    if !model::sensitive(&row.key) || row.value.is_empty() {
+    if !crate::editor::sensitive_key(&row.key) || row.value.is_empty() {
         return false;
     }
     let value = row.value.trim();
-    let credential = if row.key.eq_ignore_ascii_case("authorization") {
+    let credential = if row.key.trim().eq_ignore_ascii_case("authorization") {
         value
             .split_once(' ')
             .filter(|(s, _)| s.eq_ignore_ascii_case("basic") || s.eq_ignore_ascii_case("bearer"))
@@ -80,7 +80,7 @@ fn protected(row: &Row) -> bool {
     !credential
         .strip_prefix("{{")
         .and_then(|v| v.strip_suffix("}}"))
-        .is_some_and(|s| !s.is_empty() && !s.contains(['{', '}']))
+        .is_some_and(|s| !s.trim().is_empty() && !s.contains(['{', '}']))
 }
 
 fn encode(text: &str) -> String {

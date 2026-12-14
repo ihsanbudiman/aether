@@ -21,7 +21,11 @@ pub fn dialog(s: &crate::State) -> rune::El {
         return panel(body, footer(s, false));
     }
 
-    let selected = s.env_index.min(s.envs.len() - 1);
+    let selected = s
+        .env_problem
+        .as_ref()
+        .map_or(s.env_index, |(index, _)| *index)
+        .min(s.envs.len() - 1);
     let env = &s.envs[selected];
     let is_workspace = selected == 0;
     let has_secret = env.variables.iter().any(|var| var.secret);
@@ -42,7 +46,7 @@ pub fn dialog(s: &crate::State) -> rune::El {
             .child(label("Add environment", 12.0, SOFT)),
         "Add environment",
     )
-    .on_press(|state: &mut crate::State| {
+    .on_press(|state: &mut crate::State, tx: &mut rune::Tx| {
         let mut name = "New environment".to_string();
         let mut next = 2;
         while state.envs.iter().any(|entry| entry.name == name) {
@@ -59,8 +63,15 @@ pub fn dialog(s: &crate::State) -> rune::El {
             }],
         });
         state.env_index = state.envs.len() - 1;
+        state.env_problem = None;
         state.delete_env = false;
         state.fields.clear();
+        tx.scroll_to_bottom_instant("env-list");
+        let key = format!("env{}-name", state.env_index);
+        state
+            .fields
+            .select_name(state.tab().id, &key, &state.envs[state.env_index].name);
+        tx.focus(key, true);
     });
     let tree = col()
         .w(190.0)
@@ -128,14 +139,14 @@ pub fn dialog(s: &crate::State) -> rune::El {
         .min_h(0.0)
         .px(16.0)
         .py(14.0)
-        .child(name_row);
+        .child(name_row.key(format!("env-name-{selected}")));
     if s.session_only && !confirm_delete {
         right = right.child(session_banner());
     }
     let editor = if confirm_delete {
-        delete_panel(selected, env)
+        delete_panel(selected, env).key("env-delete")
     } else {
-        variable_editor(s, selected, env)
+        variable_editor(s, selected, env).key("env-editor")
     };
     right = right.child(editor);
 
@@ -174,7 +185,14 @@ fn header() -> El {
 }
 
 fn footer(s: &crate::State, has_secret: bool) -> El {
-    let note = if has_secret && !s.session_only {
+    let note = if let Some((invalid, _)) = &s.env_problem
+        && *invalid != s.env_index
+        && let Some(env) = s.envs.get(s.env_index)
+    {
+        label(&format!("Saving keeps {} active.", env.name), 12., MUT)
+            .max_w(340.)
+            .truncate()
+    } else if has_secret && !s.session_only {
         line(7.0).child(icon("lock", 14.0, MUT)).child(label(
             "Secrets use the system keyring when available.",
             12.0,
@@ -185,8 +203,17 @@ fn footer(s: &crate::State, has_secret: bool) -> El {
     };
     let cancel = clickable(button("Cancel", None), "Cancel environments")
         .on_press(|state: &mut crate::State| state.dismiss());
-    let save = clickable(primary_button("Save changes"), "Save environments")
-        .on_press(|state: &mut crate::State| state.commit_environments());
+    let save = clickable(primary_button("Save changes"), "Save environments").on_press(
+        |state: &mut crate::State, tx: &mut rune::Tx| {
+            state.commit_environments();
+            if let Some((index, key)) = &state.env_problem {
+                tx.instant();
+                tx.scroll_into_view(format!("env-row-{index}"));
+                tx.scroll_into_view(key.clone());
+                tx.focus(key.clone(), true);
+            }
+        },
+    );
     row()
         .h(48.0)
         .px(16.0)
@@ -222,6 +249,7 @@ fn env_row(name: &str, index: usize, selected: bool) -> El {
     clickable(item, &format!("Select environment {display}")).on_press(
         move |state: &mut crate::State| {
             state.env_index = index;
+            state.env_problem = None;
             state.delete_env = false;
             state.fields.clear();
         },
@@ -279,13 +307,16 @@ fn variable_editor(s: &crate::State, env_idx: usize, env: &model::Environment) -
         .children(rows);
 
     let add = clickable(button("Add variable", Some("plus")), "Add variable").on_press(
-        move |state: &mut crate::State| {
+        move |state: &mut crate::State, tx: &mut rune::Tx| {
             if let Some(entry) = state.envs.get_mut(env_idx) {
+                let id = model::id();
+                tx.scroll_to_bottom_instant("env-variables");
+                tx.focus(format!("env{env_idx}-{id}-name"), true);
                 entry.variables.push(model::Variable {
                     name: String::new(),
                     value: String::new(),
                     secret: false,
-                    id: model::id(),
+                    id,
                 });
             }
         },
@@ -299,12 +330,20 @@ fn variable_editor(s: &crate::State, env_idx: usize, env: &model::Environment) -
         .child(row().mt(8.0).child(add))
 }
 
-fn variable_row(s: &crate::State, env_idx: usize, var_idx: usize, var: &model::Variable) -> El {
-    let var_key = if var.id.trim().is_empty() {
+fn variable_key(var_idx: usize, var: &model::Variable) -> String {
+    if var.id.trim().is_empty() {
         format!("row{var_idx}")
     } else {
         var.id.clone()
-    };
+    }
+}
+
+pub(crate) fn variable_name_key(env_idx: usize, var_idx: usize, var: &model::Variable) -> String {
+    format!("env{env_idx}-{}-name", variable_key(var_idx, var))
+}
+
+fn variable_row(s: &crate::State, env_idx: usize, var_idx: usize, var: &model::Variable) -> El {
+    let var_key = variable_key(var_idx, var);
     let name_key = format!("env{env_idx}-{var_key}-name");
     let value_key = format!(
         "env{env_idx}-{var_key}-value{}",
@@ -505,7 +544,11 @@ fn delete_panel(env_idx: usize, env: &model::Environment) -> El {
             MUT,
         ));
     }
-    lines.push(label("This can't be undone.", 12.0, WARNING));
+    lines.push(label(
+        "Deletion is permanent once you save changes.",
+        12.0,
+        WARNING,
+    ));
 
     let keep = clickable(button("Keep environment", None), "Keep environment")
         .on_press(|state: &mut crate::State| state.delete_env = false);
@@ -518,25 +561,13 @@ fn delete_panel(env_idx: usize, env: &model::Environment) -> El {
             state.delete_env = false;
             return;
         }
-        let removed = state.envs.remove(env_idx);
-        let removed_name = if removed.name.trim().is_empty() {
-            "(unnamed environment)".to_string()
-        } else {
-            removed.name.trim().to_string()
-        };
-        if env_idx < state.env_index {
-            state.env_index -= 1;
-        } else if env_idx == state.env_index {
-            state.env_index = env_idx.saturating_sub(1);
-        }
-        if state.envs.is_empty() {
-            state.env_index = 0;
-        } else if state.env_index >= state.envs.len() {
-            state.env_index = state.envs.len() - 1;
-        }
+        state.envs.remove(env_idx);
+        // The confirmation promises workspace defaults, regardless of list order.
+        state.env_index = 0;
+        state.env_problem = None;
         state.delete_env = false;
         state.fields.clear();
-        state.notify(&format!("Deleted environment '{removed_name}'"));
+        state.notify("Save changes to delete the environment.");
     });
 
     col().grow(1.0).min_h(0.0).child(
@@ -602,4 +633,125 @@ fn danger_button(title: &str) -> El {
         .fill(rgb(DANGER_BG))
         .border(1.0, rgb(DANGER_EDGE))
         .child(caption(title, 13.0, 500.0, ON_DANGER))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Dialog, State};
+
+    #[test]
+    fn save_reveals_an_invalid_variable_without_activating_its_environment() {
+        let mut s = State::default();
+        s.new_tab();
+        s.environments();
+        let selected = s.env_index;
+        let mut production = model::Environment {
+            name: "Production".into(),
+            ..Default::default()
+        };
+        for i in 0..30 {
+            production.variables.push(model::Variable {
+                id: format!("field{i}"),
+                name: format!("v{i}"),
+                value: "local".into(),
+                ..Default::default()
+            });
+        }
+        production.variables[29].name = "v0".into();
+        s.envs.push(production);
+        let mut rt = crate::settings::test_runtime(s, (760., 540.));
+        rt.click_by_role("button", "Save environments");
+        rt.frame(1. / 60.);
+        assert_eq!(rt.state.dialog, Dialog::Environments);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("env2-field29-name"))
+        );
+        rt.paste("fixed");
+        rt.click_by_role("button", "Save environments");
+        assert_eq!(rt.state.dialog, Dialog::None);
+        assert_eq!(rt.state.ws.environments[2].variables[29].name, "fixed");
+        assert_eq!(rt.state.ws.selected, selected);
+    }
+
+    #[test]
+    fn deleting_an_environment_never_activates_the_neighboring_production_environment() {
+        let mut s = State::default();
+        s.new_tab();
+        s.ws.environments[1].name = "EU-Prod".into();
+        s.ws.environments.push(model::Environment {
+            name: "Staging".into(),
+            variables: vec![],
+        });
+        s.ws.selected = 2;
+        s.environments();
+        let mut rt = crate::settings::test_runtime(s, (760., 540.));
+        for action in ["Cancel environments", "Save environments"] {
+            rt.click_by_role("button", "Delete this environment");
+            rt.click_by_role("button", "Delete environment Staging");
+            rt.click_by_role("button", action);
+            rt.update(|s, _| {
+                assert_eq!(s.dialog, Dialog::None);
+                if action == "Cancel environments" {
+                    assert_eq!(s.ws.selected, 2);
+                    assert_eq!(s.ws.environments.len(), 3);
+                    s.environments();
+                } else {
+                    assert_eq!(s.ws.environments.len(), 2);
+                    assert_eq!(s.ws.selected, 0);
+                    assert!(!s.production());
+                }
+            });
+            rt.frame(1. / 60.);
+        }
+    }
+
+    #[test]
+    fn removing_a_row_keeps_the_next_secret_masked_through_save_and_production_prompt() {
+        let mut s = State::default();
+        s.new_tab();
+        s.edit(|r| {
+            r.method = "POST".into();
+            r.set_url("{{origin}}/users".into());
+        });
+        s.ws.environments[1].name = "EU-Prod".into();
+        let id = model::id();
+        s.ws.environments[1].variables = vec![
+            model::Variable {
+                id: model::id(),
+                name: "obsolete".into(),
+                ..Default::default()
+            },
+            model::Variable {
+                id: id.clone(),
+                name: "origin".into(),
+                secret: true,
+                value: String::new(),
+            },
+        ];
+        s.session_only = true;
+        s.environments();
+        let mut rt = crate::settings::test_runtime(s, (1440., 900.));
+        rt.click_by_role("button", "Remove variable obsolete");
+        rt.click(&format!("env1-{id}-value-secret"));
+        let local = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let marker = format!("http://{}", local.local_addr().unwrap());
+        rt.paste(&marker);
+        rt.frame(1. / 60.);
+        assert!(!rt.accessibility_json().to_string().contains(&marker));
+        rt.click_by_role("button", "Save environments");
+        assert_eq!(rt.state.ws.vars()["origin"], marker);
+        assert!(!rt.state.ws.vars().contains_key("obsolete"));
+        rt.update(|s, _| s.send());
+        rt.frame(1. / 60.);
+        assert_eq!(rt.state.dialog, Dialog::ProductionSend);
+        assert!(!rt.accessibility_json().to_string().contains(&marker));
+        rt.click_by_role("button", "Cancel");
+        assert_eq!(rt.state.dialog, Dialog::None);
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = storage::Store::open_dir(dir.path()).unwrap();
+        db.save(&rt.state.ws).unwrap();
+        assert!(db.load().unwrap().vars()["origin"].is_empty());
+    }
 }

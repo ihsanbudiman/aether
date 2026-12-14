@@ -12,7 +12,8 @@ done
 if [[ -z ${RUNE_TEST_BIN:-} ]]; then cargo build --locked --bin desktop; fi
 for theme in "$@"; do
     echo "Running native smoke test: $theme"
-    xvfb-run -a -s '-screen 0 1440x900x24 -nolisten tcp' \
+    # Keep the private server ready between app processes and their X11 probes.
+    xvfb-run -a -s '-screen 0 1440x900x24 -nolisten tcp -noreset' \
         env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET -u PYTHONOPTIMIZE RUNE_CPU_FIRST=only \
         NO_PROXY='*' no_proxy='*' python3 - "$theme" <<'PY'
 import contextlib, http.server, json, os, sqlite3, statistics, subprocess, sys, tempfile, threading, time
@@ -24,6 +25,8 @@ out = Path("target/live-rest") / theme
 out.mkdir(parents=True, exist_ok=True)
 (out / "failure.png").unlink(missing_ok=True)
 calls, auth_headers, release = [], [], threading.Event()
+# Debug binaries running under CPU emulation may take longer to present inputs.
+step_delay = float(os.getenv("RUNE_TEST_STEP_DELAY", "0.12"))
 
 class Fixture(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
@@ -61,15 +64,15 @@ def x(*args):
 
 def key(chord):
     x("key", "--delay", 30, chord)
-    time.sleep(.12)
+    time.sleep(step_delay)
 
 def click(xpos, ypos, button=1):
     x("mousemove", xpos, ypos, "click", button)
-    time.sleep(.12)
+    time.sleep(step_delay)
 
 def type_text(text):
     x("type", "--delay", 18, text)
-    time.sleep(.15)
+    time.sleep(max(.15, step_delay))
 
 def paste_url(url):
     # Exercise Rune's own X11 clipboard, without another clipboard utility.
@@ -81,9 +84,9 @@ def paste_url(url):
     key("ctrl+v")
 
 def capture(name):
-    time.sleep(.2)
+    time.sleep(max(.2, step_delay))
     path = out / (name + ".png")
-    subprocess.run(["magick", "import", "-silent", "-window", window, path], check=True)
+    subprocess.run(["magick", "import", "-silent", "-window", window, path], check=True, timeout=8)
     return path
 
 def snapshot():
@@ -101,8 +104,8 @@ def discard_edits():
     key("Return")
     wait_for("clean close", lambda: not checkpoints())
 
-def wait_for(description, predicate):
-    deadline = time.monotonic() + 6
+def wait_for(description, predicate, timeout=6):
+    deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if predicate():
             return
@@ -112,6 +115,12 @@ def wait_for(description, predicate):
 def gray(file, crop):
     return subprocess.check_output(["magick", file, "-crop", crop, "+repage",
                                     "-depth", "8", "gray:-"])
+
+def painted():
+    # A mapped X11 window can still be blank while Rune starts its renderer.
+    pixels = subprocess.check_output(["magick", "import", "-silent", "-window", window,
+                                      "-crop", "400x80+0+0", "-depth", "8", "gray:-"], timeout=8)
+    return len(set(pixels)) > 8
 
 def check_theme(choice, name):
     assert json.loads(preference.read_text()) == choice
@@ -147,24 +156,29 @@ def completed(name, status):
     wait_for(name, lambda: [item["status"] for item in snapshot().get("history", [])] == status)
     frame = capture(name)
     if status[0] in ("200", "201"):
-        # The real status label must be drawn in the response toolbar.
-        rgb = subprocess.check_output(["magick", frame, "-crop", "400x215+1030+240",
+        # Leave room for wider elapsed-time labels on slower machines.
+        # This strip still isolates the green status from the response text.
+        rgb = subprocess.check_output(["magick", frame, "-crop", "235x215+870+240",
                                        "+repage", "-depth", "8", "rgb:-"])
         assert sum(g > r+35 and g > b+15 for r,g,b in zip(*[iter(rgb)]*3)) > 12, frame
 
 @contextlib.contextmanager
 def app():
     global window
+    window = None
     with (out / "app.log").open("ab") as log:
         proc = subprocess.Popen([os.getenv("RUNE_TEST_BIN", "target/debug/desktop")], stdout=log, stderr=log)
         try:
             window = x("search", "--sync", "--onlyvisible", "--pid", proc.pid).splitlines()[0]
             x("windowfocus", window, "windowsize", window, 1440, 900)
-            time.sleep(.5)
+            wait_for("first painted frame", painted, timeout=15)
             yield proc
         except Exception:
-            if proc.poll() is None:
-                capture("failure")
+            if window and proc.poll() is None:
+                # A stale window can make ImageMagick wait for a manual selection.
+                # Preserve the original failure if the window is already gone.
+                with contextlib.suppress(subprocess.SubprocessError):
+                    capture("failure")
             raise
         finally:
             if proc.poll() is None:
@@ -321,7 +335,7 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
         completed("05-post", ["201","Cancelled","200","200"])
         assert calls[-1] == ("POST", "/users", b'{"name":"Eli"}'), calls[-1]
         discard_edits()
-    with app():
+    with app() as secret_edit:
         click(229,129)  # collection menu
         capture("06-collection-menu")
         click(126,188)  # New folder
@@ -413,6 +427,16 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
         key("Return")
         wait_for("saved example", lambda: any((Path(tmp)/"examples").glob("*.rune-example")))
         discard_edits()
+        # The synthetic session has no keyring. Discarding the request must
+        # not also silently discard an unrelated failed credential write.
+        capture("11a-unsaved-secret")
+        assert secret_edit.poll() is None
+        time.sleep(1)  # Read the warning past the autosave interval.
+        key("Tab")  # Keep editing → Quit without saving
+        key("Return")
+        assert secret_edit.wait(timeout=6) == 0
+        assert not checkpoints(), "a discarded request must not be recovered on restart"
+        assert b"fixture123" not in db.read_bytes()
     with app():
         click(19,214)  # Saved examples in the rail
         click(495,342)
@@ -451,7 +475,9 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
         assert calls[-1] == ("GET", "/compact?a=1&b=2&c=3&d=4&e=5&f=updated", b""), calls[-1]
         wait_for("compact response", lambda: snapshot()["history"][0]["status"] == "200")
         frame = capture("14-compact-get")
-        inspect_timings("14-compact-get", "420x135+285+374")
+        # The keyring notification can expire while the timings view is open.
+        # Compare the response body above it, including every JSON line.
+        inspect_timings("14-compact-get", "420x110+285+374")
         rgb = subprocess.check_output(["magick", frame, "-crop", "180x36+420+308",
                                        "+repage", "-depth", "8", "rgb:-"])
         assert sum(g > r+35 and g > b+15 for r,g,b in zip(*[iter(rgb)]*3)) > 12, frame

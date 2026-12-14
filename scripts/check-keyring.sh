@@ -15,4 +15,6 @@ env -i PATH=/usr/bin:/bin HOME="$folder" XDG_RUNTIME_DIR="$folder/runtime" \
     printf "%s" "temporary-fixture" | gnome-keyring-daemon --unlock --components=secrets >/dev/null
     gnome-keyring-daemon --start --components=secrets >/dev/null
     "$1" --ignored --exact oauth::tests::private_keyring_round_trip
+    RUNE_API_DATA_DIR="$HOME/deletion" "$1" --ignored --exact \
+        state::workspaces::tests::private_keyring_deletion_preserves_the_same_id_in_another_workspace
 ' bash "$test_bin"

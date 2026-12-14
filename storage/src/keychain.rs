@@ -27,13 +27,31 @@ pub fn set_secret(id: &str, value: &str) -> Result<(), String> {
 }
 
 pub fn delete_secret(id: &str) -> Result<(), String> {
-    delete_generic_password(SERVICE, account(id)?)
-        .map_err(|_| "Could not remove the secret from Keychain.".into())
+    deletion_result(delete_generic_password(SERVICE, account(id)?))
+}
+
+fn deletion_result(result: security_framework::base::Result<()>) -> Result<(), String> {
+    // Security.framework's errSecItemNotFound. A blank placeholder need
+    // never have had a Keychain record, even when its ID is retired.
+    const ITEM_NOT_FOUND: i32 = -25300;
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) if error.code() == ITEM_NOT_FOUND => Ok(()),
+        Err(_) => Err("Could not remove the secret from Keychain.".into()),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deletion_accepts_only_success_or_an_absent_item() {
+        use security_framework::base::Error;
+        assert!(deletion_result(Ok(())).is_ok());
+        assert!(deletion_result(Err(Error::from_code(-25300))).is_ok());
+        assert!(deletion_result(Err(Error::from_code(-25293))).is_err());
+    }
 
     #[test]
     fn reject_invalid_accounts_before_keychain_access() {

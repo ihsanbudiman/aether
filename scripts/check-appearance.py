@@ -18,7 +18,7 @@ def main():
                     "XDG_CONFIG_HOME", "XDG_DATA_HOME", "PYTHONOPTIMIZE"):
             env.pop(key, None)
         subprocess.run(["dbus-run-session", "--", "xvfb-run", "-a", "-s",
-                        "-screen 0 1440x900x24 -nolisten tcp", sys.executable,
+                        "-screen 0 1440x900x24 -nolisten tcp -noreset", sys.executable,
                         "-c", "import runpy,sys; runpy.run_path(sys.argv[1])['exercise']()",
                         __file__], env=env, check=True)
 
@@ -61,7 +61,7 @@ def exercise():
         deadline = time.monotonic() + 5
         while True:
             pixels = subprocess.check_output(["magick", "import", "-silent", "-window", window,
-                                              "-resize", "1x1!", "-depth", "8", "gray:-"])
+                                              "-resize", "1x1!", "-depth", "8", "gray:-"], timeout=8)
             saved = json.loads(preference.read_text()) if preference.exists() else None
             if saved == mode and (pixels[0] < 90 if dark else pixels[0] > 165):
                 return
@@ -106,7 +106,9 @@ def exercise():
                 # Settings changes apply without saving unrelated timeout/history edits.
                 x("mousemove", 1420, 21, "click", 1)
                 time.sleep(.25)
-                x("mousemove", 915, 372, "click", 1)
+                x("mousemove", 465, 350, "click", 1)  # Appearance
+                time.sleep(.2)
+                x("mousemove", 1015, 345, "click", 1)  # Dark
                 time.sleep(.2)
                 x("key", "Escape")
                 expect("dark", True)

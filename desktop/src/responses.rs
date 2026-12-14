@@ -13,14 +13,16 @@ use rune_kit::{Menu, MenuItem, Placement};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{self, BufRead, BufReader, Read, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 use transport::{MAX_PREVIEW_BYTES, Response};
 
 mod compare;
+mod library;
+use library::{Purpose, scan};
+pub use library::{delete_finished, delete_queued, poll, prepare_export, reindex};
 
 const EXT: &str = "rune-example";
 const LIMIT: usize = 1024 * 1024;
@@ -49,6 +51,12 @@ pub struct State {
     include_headers: bool,
     capture: Capture,
     entries: Vec<Entry>,
+    first: usize,
+    scan: Option<library::Scan>,
+    opening: Option<library::Opening>,
+    library_error: Option<&'static str>,
+    pending_deletes: HashSet<PathBuf>,
+    export: library::Export,
     headers: bool,
     offset: usize,
 }
@@ -69,6 +77,7 @@ struct Capture {
     file: Option<PathBuf>,
 }
 
+#[derive(Clone)]
 pub(crate) struct Entry {
     pub(crate) path: PathBuf,
     pub(crate) name: String,
@@ -81,29 +90,15 @@ pub(crate) struct Entry {
 /// request in the sidebar tree. Rebuilt from metadata lines only.
 pub type Index = BTreeMap<String, Vec<Entry>>;
 
-fn index_in(dir: &Path) -> Index {
+fn linked_index(entries: impl Iterator<Item = Entry>) -> Index {
     let mut index = Index::new();
-    if let Ok((entries, _)) = list(dir) {
-        for entry in entries.into_iter().filter(|e| !e.request_id.is_empty()) {
-            index
-                .entry(entry.request_id.clone())
-                .or_default()
-                .push(entry);
-        }
+    for entry in entries.filter(|e| !e.request_id.is_empty()) {
+        index
+            .entry(entry.request_id.clone())
+            .or_default()
+            .push(entry);
     }
     index
-}
-
-pub fn reindex(s: &mut App) {
-    s.examples = crate::persistence::dir()
-        .map(|root| index_in(&root.join("examples")))
-        .unwrap_or_default();
-}
-
-impl State {
-    pub fn entries_removed(&mut self, path: &Path) {
-        self.entries.retain(|entry| entry.path != path);
-    }
 }
 
 pub fn ask_delete_example(s: &mut App, path: &Path, name: &str) {
@@ -115,14 +110,8 @@ pub fn ask_delete_example(s: &mut App, path: &Path, name: &str) {
 
 /// Opens one saved example straight from the sidebar tree.
 pub fn open_example(s: &mut App, path: &Path) {
-    let Ok(cap) = read_capture(path) else {
-        reindex(s);
-        return s.notify("Could not read this saved example.");
-    };
     s.show(Dialog::Responses);
-    s.responses.headers = cap.body.is_empty() || cap.binary;
-    s.responses.capture = cap;
-    s.responses.page = Page::Detail;
+    library::open(s, path.to_owned());
 }
 
 impl Capture {
@@ -172,9 +161,7 @@ impl Capture {
     }
 
     fn filename(&self, include_headers: bool) -> String {
-        let root = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_default();
+        let root = std::env::home_dir().unwrap_or_default();
         let downloads = root.join("Downloads");
         let dir = if downloads.is_dir() { downloads } else { root };
         let ext = if include_headers { "http" } else { &self.ext };
@@ -327,11 +314,7 @@ fn read_capture(path: &Path) -> io::Result<Capture> {
 }
 
 fn write_new(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)?;
+    let mut file = crate::transfer::create_export(path)?;
     let result = write(&mut file).and_then(|()| file.sync_all());
     if result.is_err() {
         let _ = fs::remove_file(path);
@@ -340,10 +323,13 @@ fn write_new(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io
 }
 
 fn save_example(dir: &Path, name: &str, cap: &Capture) -> io::Result<PathBuf> {
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)?;
+    let mut dirs = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        dirs.mode(0o700);
+    }
+    dirs.recursive(true).create(dir)?;
     if !cap.request_id.is_empty() && !valid_request_id(&cap.request_id) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
@@ -377,6 +363,7 @@ pub(crate) fn purge_linked(root: &Path, ids: &[String]) -> io::Result<()> {
     if dir.is_symlink() {
         return Err(io::ErrorKind::InvalidInput.into());
     }
+    let ids: HashSet<_> = ids.iter().collect();
     let (entries, skipped) = list(&dir)?;
     for entry in entries {
         if !entry.request_id.is_empty() && ids.contains(&entry.request_id) {
@@ -390,12 +377,19 @@ pub(crate) fn purge_linked(root: &Path, ids: &[String]) -> io::Result<()> {
 }
 
 fn list(dir: &Path) -> io::Result<(Vec<Entry>, usize)> {
+    list_until(dir, || false)
+}
+
+fn list_until(dir: &Path, cancelled: impl Fn() -> bool) -> io::Result<(Vec<Entry>, usize)> {
     let mut entries = Vec::new();
     let mut skipped = 0;
     if !dir.try_exists()? {
         return Ok((entries, skipped));
     }
     for file in fs::read_dir(dir)? {
+        if cancelled() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         let file = file?;
         let path = file.path();
         if !file.file_type()?.is_file() || path.extension().and_then(|v| v.to_str()) != Some(EXT) {
@@ -484,19 +478,39 @@ fn parse_header_block(text: &str) -> Vec<(String, String)> {
     out
 }
 
-fn export_examples_in(dir: &Path, ws: &model::Workspace) -> BTreeMap<String, Vec<Value>> {
+fn export_examples_in(
+    dir: &Path,
+    ws: &model::Workspace,
+    root: Option<&str>,
+    cancelled: &dyn Fn() -> bool,
+    excluded: &HashSet<PathBuf>,
+    included: &mut Vec<PathBuf>,
+) -> io::Result<BTreeMap<String, Vec<Value>>> {
+    let purged: HashSet<_> = ws.pending_purge.iter().map(String::as_str).collect();
     let saved: BTreeSet<&str> = ws
         .requests
         .iter()
+        .filter(|r| {
+            root.is_none_or(|path| {
+                r.folder == path
+                    || r.folder
+                        .strip_prefix(path)
+                        .is_some_and(|tail| tail.starts_with('/'))
+            })
+        })
         .map(|r| r.id.as_str())
-        .filter(|id| !id.is_empty())
+        .filter(|id| !id.is_empty() && !purged.contains(id))
         .collect();
     let mut out: BTreeMap<String, Vec<Value>> = BTreeMap::new();
-    let Ok((entries, _)) = list(dir) else {
-        return out;
-    };
+    let (entries, _) = list_until(dir, cancelled)?;
     for entry in entries {
-        if entry.request_id.is_empty() || !saved.contains(entry.request_id.as_str()) {
+        if cancelled() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        if excluded.contains(&entry.path)
+            || entry.request_id.is_empty()
+            || !saved.contains(entry.request_id.as_str())
+        {
             continue;
         }
         let Ok(cap) = read_capture(&entry.path) else {
@@ -525,6 +539,7 @@ fn export_examples_in(dir: &Path, ws: &model::Workspace) -> BTreeMap<String, Vec
         } else {
             cap.name.clone()
         };
+        included.push(entry.path);
         out.entry(entry.request_id).or_default().push(json!({
             "name": name,
             "status": phrase,
@@ -533,17 +548,7 @@ fn export_examples_in(dir: &Path, ws: &model::Workspace) -> BTreeMap<String, Vec
             "header": headers,
         }));
     }
-    out
-}
-
-/// Examples linked to saved requests, keyed by saved request id, as Postman
-/// v2.1 response objects. Binary, truncated and unlinked examples are
-/// skipped, as are sensitive headers (no cookie/originalRequest is emitted).
-pub fn export_examples(ws: &model::Workspace) -> BTreeMap<String, Vec<Value>> {
-    let Ok(root) = crate::persistence::dir() else {
-        return BTreeMap::new();
-    };
-    export_examples_in(&root.join("examples"), ws)
+    Ok(out)
 }
 
 fn has_control(s: &str) -> bool {
@@ -758,22 +763,25 @@ fn import_examples_in(
     ws: &model::Workspace,
     examples: BTreeMap<String, Vec<Value>>,
 ) -> usize {
+    if examples.is_empty() {
+        return 0;
+    }
+    let names: BTreeMap<_, _> = ws
+        .requests
+        .iter()
+        .map(|r| (r.id.as_str(), r.name.as_str()))
+        .collect();
     let mut failed = 0usize;
     for (request_id, responses) in examples {
-        let source = if valid_request_id(&request_id) {
-            ws.requests
-                .iter()
-                .find(|r| r.id == request_id)
-                .map(|r| r.name.clone())
-        } else {
-            None
-        };
-        let Some(source) = source else {
+        let Some(&source) = names
+            .get(request_id.as_str())
+            .filter(|_| valid_request_id(&request_id))
+        else {
             failed += responses.len();
             continue;
         };
         for response in &responses {
-            let saved = match capture_from_postman(&request_id, &source, response) {
+            let saved = match capture_from_postman(&request_id, source, response) {
                 Some(cap) => save_example(dir, &cap.name, &cap).is_ok(),
                 None => false,
             };
@@ -814,24 +822,14 @@ fn duplicate_name(existing: &HashSet<String>, name: &str) -> String {
     unreachable!()
 }
 
-fn duplicate_example(cap: &Capture) -> io::Result<PathBuf> {
+fn duplicate_example(cap: &Capture, entries: &[Entry]) -> io::Result<PathBuf> {
     let path = cap.file.as_ref().ok_or_else(invalid_input)?;
     let dir = path.parent().ok_or_else(invalid_input)?;
-    let existing: HashSet<String> = list(dir)?.0.iter().map(|e| e.name.clone()).collect();
-    let mut copy = Capture {
-        name: cap.name.clone(),
-        source: cap.source.clone(),
-        request_id: cap.request_id.clone(),
-        status: cap.status.clone(),
-        headers: cap.headers.clone(),
-        body: cap.body.clone(),
-        ext: cap.ext.clone(),
-        binary: cap.binary,
-        truncated: cap.truncated,
-        file: None,
-    };
-    copy.name = duplicate_name(&existing, &cap.name);
-    save_example(dir, &copy.name.clone(), &copy)
+    if !entries.iter().any(|entry| &entry.path == path) {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    let existing = entries.iter().map(|e| e.name.clone()).collect();
+    save_example(dir, &duplicate_name(&existing, &cap.name), cap)
 }
 
 fn update_text(path: &Path, body: &str) -> io::Result<Capture> {
@@ -887,32 +885,34 @@ fn rename_example(path: &Path, new_name: &str) -> io::Result<PathBuf> {
     Ok(new_path)
 }
 
-fn refresh_entries(s: &mut App, dir: &Path) {
-    if let Ok((entries, _)) = list(dir) {
-        s.responses.entries = entries
-            .into_iter()
-            .filter(|entry| !s.ws.hidden(&entry.request_id))
-            .collect();
-    }
-    reindex(s);
+fn forget_path(s: &mut App, path: &Path) {
+    s.responses.entries_removed(path);
+    s.examples.retain(|_, entries| {
+        entries.retain(|entry| entry.path != path);
+        !entries.is_empty()
+    });
 }
 
+fn refresh_after_save(s: &mut App, path: &Path, success: &str) {
+    // The current page no longer represents the names and order on disk.
+    s.responses.entries.clear();
+    if let Some(dir) = path.parent() {
+        scan(s, dir.to_owned(), Purpose::Index);
+    }
+    s.notify(success);
+}
+
+const DIRECTORY_ERROR: &str = "Could not read the examples directory.";
+const READ_ONLY: &str = "This workspace is read-only. Open it for writing to change examples.";
+
 fn duplicate_current(s: &mut App) {
-    let Some(path) = s.responses.capture.file.clone() else {
-        return;
-    };
-    let Ok(cap) = read_capture(&path) else {
-        return s.notify("Could not read this saved example.");
-    };
-    match duplicate_example(&cap) {
-        Ok(new_path) => {
-            if let Some(parent) = new_path.parent() {
-                let parent = parent.to_owned();
-                refresh_entries(s, &parent);
-            }
-            s.notify("Example duplicated.");
-        }
-        Err(_) => s.notify("Could not duplicate this example."),
+    if !s.owns_workspace() {
+        return s.notify(READ_ONLY);
+    }
+    if let Some(path) = &s.responses.capture.file
+        && let Some(dir) = path.parent()
+    {
+        scan(s, dir.to_owned(), Purpose::Duplicate(path.clone()));
     }
 }
 
@@ -978,35 +978,56 @@ fn pick_file(s: &mut App) {
 }
 
 pub fn reset(state: &mut State) {
-    *state = State::default();
+    // Closing a dialog cancels its actions, but the sidebar still needs its index.
+    let mut scan = state.scan.take();
+    if let Some(work) = &mut scan {
+        work.purpose = Purpose::Index;
+    }
+    *state = State {
+        pending_deletes: std::mem::take(&mut state.pending_deletes),
+        scan,
+        ..State::default()
+    };
 }
 
 pub fn browse(s: &mut App) {
     s.show(Dialog::Responses);
-    reindex(s);
-    let result = crate::persistence::dir().and_then(|root| {
-        list(&root.join("examples"))
-            .map_err(|_| "Could not read the examples directory.".to_owned())
-    });
-    match result {
-        Ok((entries, skipped)) => {
-            s.responses.entries = entries
-                .into_iter()
-                .filter(|entry| !s.ws.hidden(&entry.request_id))
-                .collect();
-            if skipped > 0 {
-                s.notify(&format!("Skipped {skipped} unreadable examples."));
-            }
-        }
-        Err(msg) => s.notify(&msg),
+    match crate::persistence::dir() {
+        Ok(root) => scan(s, root.join("examples"), Purpose::Browse),
+        Err(_) => s.responses.library_error = Some(DIRECTORY_ERROR),
+    }
+}
+
+fn back_to_library(s: &mut App) {
+    let state = &mut s.responses;
+    if let Some(work) = &mut state.scan
+        && matches!(work.purpose, Purpose::Duplicate(_))
+    {
+        work.purpose = Purpose::Index;
+    }
+    if state.entries.is_empty() {
+        let first = state.first;
+        browse(s);
+        s.responses.first = first;
+    } else {
+        state.capture = Capture::default();
+        state.value.clear();
+        state.page = Page::Library;
+        s.fields.clear();
     }
 }
 
 fn start(s: &mut App, page: Page) {
+    if page == Page::Example && !s.owns_workspace() {
+        return s.notify(READ_ONLY);
+    }
     let tab = s.tab();
     let Some(response) = &tab.response else {
         return;
     };
+    if page == Page::Example && response.body_bytes().len() > MAX_PREVIEW_BYTES {
+        return s.notify("Examples have a 10 MiB limit. Use Save to file for the full response.");
+    }
     let capture = Capture::new(
         response,
         crate::state::display_name(&tab.request),
@@ -1031,6 +1052,13 @@ fn export(s: &mut App) {
 
 pub fn confirm(s: &mut App) {
     let state = &s.responses;
+    if matches!(
+        state.page,
+        Page::Edit | Page::Rename | Page::Example | Page::Delete | Page::DeleteFromTree
+    ) && !s.owns_workspace()
+    {
+        return s.notify(READ_ONLY);
+    }
     let value = state.value.trim().to_owned();
     let linked = (state.page == Page::Example).then(|| state.capture.request_id.clone());
     let result = match state.page {
@@ -1070,14 +1098,11 @@ pub fn confirm(s: &mut App) {
             };
             match rename_example(&path, &value) {
                 Ok(new_path) => {
-                    s.responses.capture.name = value.clone();
+                    s.responses.capture.name = value;
                     s.responses.capture.file = Some(new_path.clone());
-                    if let Some(parent) = new_path.parent() {
-                        let parent = parent.to_owned();
-                        refresh_entries(s, &parent);
-                    }
                     s.responses.page = Page::Detail;
-                    s.notify("Example renamed.");
+                    forget_path(s, &path);
+                    refresh_after_save(s, &new_path, "Example renamed.");
                 }
                 Err(_) => s.notify("Could not rename this example."),
             }
@@ -1106,7 +1131,10 @@ pub fn confirm(s: &mut App) {
             if fs::remove_file(path).is_err() {
                 return s.notify("Could not delete this example.");
             }
-            browse(s);
+            let path = path.clone();
+            s.responses.capture.file = None;
+            forget_path(s, &path);
+            back_to_library(s);
             return;
         }
     };
@@ -1186,6 +1214,26 @@ pub fn trigger(s: &App, overlays: &mut Vec<El>, compact: bool) -> El {
 pub fn panel(s: &App) -> El {
     let state = &s.responses;
     let cap = &state.capture;
+    if state.opening.is_some() {
+        return frame(
+            "Saved example",
+            480.,
+            label("Opening example…", 13., MUT),
+            None,
+        );
+    }
+    if state
+        .scan
+        .as_ref()
+        .is_some_and(|work| matches!(work.purpose, Purpose::Duplicate(_)))
+    {
+        return frame(
+            "Duplicate example",
+            480.,
+            label("Checking example names…", 13., MUT),
+            None,
+        );
+    }
     match state.page {
         Page::Library => library(s),
         Page::Detail => detail(s),
@@ -1316,7 +1364,7 @@ pub fn panel(s: &App) -> El {
                 );
             }
             if cap.truncated {
-                content = content.child(label("Only the first 10 MiB were captured. Saving will create a partial response.", 12., WARNING).wrap_anywhere());
+                content = content.child(label("Only the captured portion of the response will be saved.", 12., WARNING).wrap_anywhere());
             }
             if file && !state.include_headers && cap.body.is_empty() {
                 content = content.child(label(
@@ -1352,11 +1400,41 @@ pub fn panel(s: &App) -> El {
     }
 }
 
+const PAGE_SIZE: usize = 50;
+
+fn page_bounds(first: usize, count: usize) -> (usize, usize) {
+    let start = first.min(count.saturating_sub(1)) / PAGE_SIZE * PAGE_SIZE;
+    (start, start.saturating_add(PAGE_SIZE).min(count))
+}
+
 fn library(s: &App) -> El {
     let state = &s.responses;
+    if let Some(message) = state.library_error {
+        return frame(
+            "Saved examples",
+            660.,
+            label(message, 13., MUT),
+            Some(line(8.).child(secondary("Retry", browse))),
+        );
+    }
+    if state
+        .scan
+        .as_ref()
+        .is_some_and(|work| work.purpose == Purpose::Browse)
+    {
+        return frame(
+            "Saved examples",
+            660.,
+            col()
+                .h(290.)
+                .center()
+                .child(label("Loading examples…", 13., MUT)),
+            None,
+        );
+    }
     let mut list = col()
         .h(290.)
-        .key("examples-list")
+        .key(format!("examples-list-{}", state.first))
         .scroll(Default::default());
     if state.entries.is_empty() {
         list = list
@@ -1368,10 +1446,13 @@ fn library(s: &App) -> El {
                 MUT,
             ));
     }
-    for (index, entry) in state.entries.iter().enumerate() {
+    let count = state.entries.len();
+    let (first, end) = page_bounds(state.first, count);
+    for entry in &state.entries[first..end] {
+        let path = entry.path.clone();
         list = list.child(
             line(9.)
-                .key(format!("example-{index}"))
+                .key(format!("example-{}", path.display()))
                 .h(32.)
                 .px(7.)
                 .radius(5.)
@@ -1392,21 +1473,21 @@ fn library(s: &App) -> El {
                 .child(icon("next", 12., MUT))
                 .on_press(move |s: &mut App, tx: &mut Tx| {
                     tx.instant();
-                    let Some(entry) = s.responses.entries.get(index) else {
-                        return;
-                    };
-                    match read_capture(&entry.path) {
-                        Ok(cap) => {
-                            s.responses.headers = cap.body.is_empty() || cap.binary;
-                            s.responses.capture = cap;
-                            s.responses.page = Page::Detail;
-                        }
-                        Err(_) => s.notify("Could not read this saved example."),
-                    }
+                    library::open(s, path.clone());
                 }),
         );
     }
-    frame("Saved examples", 660., list, None)
+    let actions = (count > PAGE_SIZE).then(|| {
+        line(8.)
+            .child(label(&format!("{}–{end} of {count}", first + 1), 13., MUT))
+            .child(spacer())
+            .children(
+                (first > 0)
+                    .then(|| secondary("Previous", move |s| s.responses.first = first - PAGE_SIZE)),
+            )
+            .children((end < count).then(|| secondary("Next", move |s| s.responses.first = end)))
+    });
+    frame("Saved examples", 660., list, actions)
 }
 
 fn detail(s: &App) -> El {
@@ -1454,7 +1535,8 @@ fn detail(s: &App) -> El {
                 )
                 .child(spacer())
                 .children(
-                    (!state.headers
+                    (s.owns_workspace()
+                        && !state.headers
                         && !cap.binary
                         && !cap.truncated
                         && cap.body.len() <= LIMIT
@@ -1483,7 +1565,9 @@ fn detail(s: &App) -> El {
         .key(format!("saved-{}-{}", state.headers, state.offset))
         .h(218.)
         .scroll_xy();
-    let mut actions = line(8.).child(secondary("Back", browse)).child(spacer());
+    let mut actions = line(8.)
+        .child(secondary("Back", back_to_library))
+        .child(spacer());
     let text = if state.headers {
         Some(cap.headers.as_str())
     } else if cap.binary {
@@ -1520,24 +1604,22 @@ fn detail(s: &App) -> El {
     if linked {
         actions = actions.child(secondary("Open request", open_linked_request));
     }
-    if cap.file.is_some() {
+    if cap.file.is_some() && s.owns_workspace() {
         actions = actions
             .child(secondary("Duplicate", duplicate_current))
             .child(secondary("Rename…", |s| {
                 s.responses.value = s.responses.capture.name.clone();
                 s.responses.page = Page::Rename;
-            }));
+            }))
+            .child(secondary("Delete", |s| s.responses.page = Page::Delete));
     }
-    actions = actions
-        .child(secondary("Delete", |s| s.responses.page = Page::Delete))
-        .child(primary("Save to file", |s, _| export(s)));
+    actions = actions.child(primary("Save to file", |s, _| export(s)));
     frame("Saved example", 680., content, Some(actions))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     struct Temp(PathBuf);
     impl Temp {
@@ -1566,11 +1648,15 @@ mod tests {
         };
         let path = save_example(&dir.0, "../name", &cap).unwrap();
         assert_eq!(path.parent(), Some(dir.0.as_path()));
-        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
-        assert_eq!(
-            fs::metadata(&dir.0).unwrap().permissions().mode() & 0o077,
-            0
-        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
+            assert_eq!(
+                fs::metadata(&dir.0).unwrap().permissions().mode() & 0o077,
+                0
+            );
+        }
         assert_ne!(save_example(&dir.0, "../name", &cap).unwrap(), path);
         let (entries, skipped) = list(&dir.0).unwrap();
         assert_eq!((entries.len(), skipped), (2, 0));
@@ -1746,7 +1832,15 @@ a1234"#,
         ] {
             save_example(&dir.0, &cap.name.clone(), &cap).unwrap();
         }
-        let exported = export_examples_in(&dir.0, &ws);
+        let exported = export_examples_in(
+            &dir.0,
+            &ws,
+            None,
+            &|| false,
+            &HashSet::new(),
+            &mut Vec::new(),
+        )
+        .unwrap();
         assert_eq!(exported.keys().collect::<Vec<_>>(), vec!["req-1"]);
         let responses = &exported["req-1"];
         assert_eq!(responses.len(), 2);
@@ -1816,7 +1910,15 @@ a1234"#,
         assert!(cap.headers.contains("X-Trace"));
         assert!(cap.headers.contains("X-String"));
         assert!(!cap.headers.contains("secret"));
-        let exported = export_examples_in(&dir.0, &ws);
+        let exported = export_examples_in(
+            &dir.0,
+            &ws,
+            None,
+            &|| false,
+            &HashSet::new(),
+            &mut Vec::new(),
+        )
+        .unwrap();
         assert_eq!(exported["req-1"][0]["body"], "{\"ok\":true}");
         assert!(
             !exported["req-1"][0]["header"]
@@ -1836,11 +1938,64 @@ a1234"#,
         ] {
             save_example(&dir.0, &cap.name.clone(), &cap).unwrap();
         }
-        let index = index_in(&dir.0);
+        let index = linked_index(list(&dir.0).unwrap().0.into_iter());
         assert_eq!(index.len(), 2);
         let names: Vec<_> = index["req-1"].iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, ["A", "B"]);
         assert_eq!(index["req-2"][0].status, "201 Created");
+
+        let mut app = App::default();
+        app.ws.trash.push(model::Trashed {
+            requests: workspace_with(&["req-1"]).requests,
+            ..Default::default()
+        });
+        app.ws.pending_purge.push("req-2".into());
+        app.show(Dialog::Responses);
+        scan(&mut app, dir.0.clone(), Purpose::Browse);
+        library::settle(&mut app);
+        assert_eq!(app.responses.entries.len(), 1);
+        assert_eq!(app.responses.entries[0].name, "Legacy");
+        assert_eq!(app.examples["req-1"].len(), 2, "Undo keeps linked examples");
+    }
+
+    #[test]
+    fn an_example_can_disappear_while_dragging_the_editor_splitter() {
+        let dir = Temp::new();
+        let cap = example_cap("A", "req-1", "200 OK", "payload", false, false);
+        save_example(&dir.0, "A", &cap).unwrap();
+        let mut s = App::default();
+        s.new_tab();
+        s.ws = workspace_with(&["req-1"]);
+        s.examples = linked_index(list(&dir.0).unwrap().0.into_iter());
+        s.examples_open.insert("req-1".into());
+        let mut rt = rune::Runtime::new(s, crate::view, (1200., 900.), rune::Env::new(true, 1.));
+        rt.set_system_reduced_motion(true);
+        rt.frame(1. / 60.);
+        let visible = |rt: &rune::Runtime<App>| {
+            rt.elements().iter().any(|e| {
+                e.key
+                    .as_deref()
+                    .is_some_and(|key| key.starts_with("example-row-"))
+            })
+        };
+        assert!(visible(&rt));
+        let [x, y, w, h] = rt
+            .elements()
+            .iter()
+            .find(|e| e.key.as_deref() == Some("editor-split"))
+            .unwrap()
+            .rect;
+        rt.pointer_down(x + w / 2., y + h / 2.);
+        rt.pointer_move(x + w / 2., y + 25.);
+        rt.frame(1. / 60.);
+        assert!(rt.state.ws.split > 0.);
+        rt.update(|s, tx| {
+            s.examples.clear();
+            // Storage completions call tx.instant() at the end of State::poll.
+            tx.instant();
+        });
+        rt.frame(1. / 60.);
+        assert!(!visible(&rt));
     }
 
     #[test]
@@ -1892,12 +2047,41 @@ a1234"#,
     }
 
     #[test]
+    fn read_only_session_cannot_modify_another_writers_examples() {
+        let dir = Temp::new();
+        let _owner = storage::Store::open_dir(&dir.0).unwrap();
+        assert!(storage::Store::open_dir(&dir.0).is_err());
+        let examples = dir.0.join("examples");
+        let cap = example_cap("Original", "req-1", "200 OK", "payload", false, false);
+        let path = save_example(&examples, "Original", &cap).unwrap();
+        let original = fs::read(&path).unwrap();
+        let mut app = App::default();
+        app.new_tab();
+        open_example(&mut app, &path);
+        library::settle(&mut app);
+        for page in [Page::Edit, Page::Rename, Page::Delete] {
+            app.responses.page = page;
+            app.responses.value = "changed".into();
+            confirm(&mut app);
+            assert!(fs::read(&path).unwrap() == original);
+            assert!(app.notice.contains("read-only"));
+        }
+        duplicate_current(&mut app);
+        assert_eq!(list(&examples).unwrap().0.len(), 1);
+        export(&mut app);
+        let output = dir.0.join("export.txt");
+        app.responses.value = output.to_string_lossy().into_owned();
+        confirm(&mut app);
+        assert_eq!(fs::read(output).unwrap(), cap.body);
+    }
+
+    #[test]
     fn duplicate_and_rename_examples_keep_content_and_link() {
         let dir = Temp::new();
         let cap = example_cap("Original", "req-1", "200 OK", "payload", false, false);
         let path = save_example(&dir.0, "Original", &cap).unwrap();
         let opened = read_capture(&path).unwrap();
-        let copy_path = duplicate_example(&opened).unwrap();
+        let copy_path = duplicate_example(&opened, &list(&dir.0).unwrap().0).unwrap();
         assert_ne!(copy_path, path);
         let copied = read_capture(&copy_path).unwrap();
         assert_eq!(copied.name, "Original copy");
@@ -1912,10 +2096,13 @@ a1234"#,
         assert_eq!(read_capture(&renamed_path).unwrap().body, updated.body);
         assert!(rename_example(&copy_path, "").is_err());
         assert!(copy_path.exists());
-        let mut s = App::default();
+        let mut s = App::with_test_store(storage::Store::open_dir(&dir.0).unwrap());
         s.new_tab();
         s.responses.capture = read_capture(&renamed_path).unwrap();
+        s.dialog = Dialog::Responses;
+        s.responses.page = Page::Detail;
         duplicate_current(&mut s);
+        library::settle(&mut s);
         assert_eq!(list(&dir.0).unwrap().0.len(), 3);
         assert_eq!(s.notice, "Example duplicated.");
     }

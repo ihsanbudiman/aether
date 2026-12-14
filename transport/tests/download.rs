@@ -122,6 +122,51 @@ fn cancellation_removes_staged_bytes() {
 }
 
 #[test]
+fn cancelling_a_live_download_keeps_only_complete_events_and_no_file() {
+    let client = Client::new().unwrap().with_preview_limit(32);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("stream");
+    let url = serve(move |mut stream| {
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n\
+              event: update\r\ndata: hello\r\nextension: ignored\r\n\r\ndata: incomplete",
+            )
+            .unwrap();
+        let _ = stream.read(&mut [0]);
+    });
+    let (tx, rows) = mpsc::channel();
+    let (complete, done) = mpsc::channel();
+    let cancel = client.send_with_events(
+        Request {
+            method: "GET".into(),
+            url,
+            ..Default::default()
+        },
+        Default::default(),
+        5,
+        Some(path.clone()),
+        move |batch| {
+            for row in batch {
+                tx.send(row).unwrap();
+            }
+        },
+        move |response| complete.send(response).unwrap(),
+    );
+    let row = rows.recv_timeout(WAIT).unwrap();
+    assert_eq!(row.name, "update");
+    assert_eq!(row.data, "hello");
+    assert!(!path.exists());
+    cancel.cancel();
+    assert_eq!(
+        done.recv_timeout(WAIT).unwrap().err().unwrap(),
+        "Request cancelled."
+    );
+    assert!(rows.try_recv().is_err());
+    assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+}
+
+#[test]
 fn refuses_existing_and_racing_destinations() {
     let client = Client::new().unwrap();
     let dir = tempfile::tempdir().unwrap();

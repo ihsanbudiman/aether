@@ -9,10 +9,12 @@ model = { path = "../model" }
 cookie_store = { version = "0.22", default-features = false }
 psl = "2"
 hyper-util = { version = "0.1", features = ["client-legacy"] }
-rustix = { version = "1", features = ["fs"] }
 reqwest = { version = "0.12.24", default-features = false, features = ["rustls-tls-native-roots", "http2", "multipart", "gzip", "brotli", "deflate"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 tokio = { version = "1", features = ["rt-multi-thread", "time", "macros", "fs", "io-util"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 
 tempfile = "3"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }

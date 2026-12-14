@@ -246,6 +246,44 @@ fn automatic(url: String) -> App {
     apply(&mut s).unwrap();
     s
 }
+
+#[test]
+fn replacing_a_secret_invalidates_manual_refresh_even_when_the_name_is_reused() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut s = automatic(format!("http://{}/token", listener.local_addr().unwrap()));
+    s.environments();
+    s.envs[s.env_index].variables[0].value = "replacement".into();
+    s.commit_environments();
+    assert!(s.oauth_accounts.is_empty());
+    assert!(s.oauth.saved.is_none());
+    open(&mut s);
+    assert!(!s.oauth.remember);
+    assert!(begin(&mut s, true).is_err());
+    assert!(s.oauth.pending.is_none());
+    assert_eq!(s.ws.vars()["oauth_token"], "replacement");
+}
+
+#[test]
+fn session_only_refresh_requires_the_original_secret_and_bearer_request() {
+    let mut s = app("http://127.0.0.1:1/token".into(), Grant::Pkce);
+    s.oauth.ready = Some(Tokens {
+        access: "temporary".into(),
+        refresh: "superseded".into(),
+        expires: None,
+        expires_at: None,
+    });
+    apply(&mut s).unwrap();
+    open(&mut s);
+    assert!(s.oauth.saved.is_some());
+    let selected = s.ws.selected;
+    s.ws.environments[selected].variables[0].id = model::id();
+    assert!(begin(&mut s, true).is_err());
+    assert!(s.oauth.pending.is_none());
+    s.dismiss();
+    open(&mut s);
+    assert!(s.oauth.saved.is_none());
+}
+
 fn finish_refresh(s: &mut App) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while tick(s) {
@@ -461,4 +499,5 @@ fn private_keyring_round_trip() {
     let record = storage::get_secret(&id).unwrap();
     assert!(record.contains("rotated-private") && !record.contains("mock-refresh"));
     storage::delete_secret(&id).unwrap();
+    storage::delete_secret(&id).expect("removing an already absent secret is harmless");
 }

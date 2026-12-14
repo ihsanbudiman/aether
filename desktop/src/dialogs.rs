@@ -3,6 +3,18 @@ use crate::{State, fields, state::Dialog, ui::*};
 use rune::Tx;
 
 pub fn panel(s: &State, overlays: &mut Vec<El>) -> Option<El> {
+    if let Some(progress) = s.workspace_progress() {
+        return Some(
+            col()
+                .key("workspace-progress")
+                .radius(11.)
+                .fill(rgb(EDITOR))
+                .border(1., rgb(OUTLINE))
+                .px(28.)
+                .py(20.)
+                .child(bold(progress, 14., INK)),
+        );
+    }
     Some(match s.dialog {
         Dialog::None => return None,
         Dialog::Save | Dialog::Manage => request(s, overlays),
@@ -13,7 +25,18 @@ pub fn panel(s: &State, overlays: &mut Vec<El>) -> Option<El> {
         Dialog::Responses => crate::responses::panel(s),
         Dialog::Delete => deletion(s),
         Dialog::Close | Dialog::Quit => unsaved(s),
-        Dialog::Settings => settings(s),
+        Dialog::UnsavedSecrets(action) => unsaved_secrets(s, action),
+        Dialog::CredentialCleanup => frame(
+            "Some credentials remain in the keyring",
+            510.,
+            hint("The workspace was deleted. Unlock the system keyring and retry to remove its remaining credentials."),
+            Some(line(8.).children([
+                secondary("Leave in keyring", State::leave_credentials).key("leave-credentials"),
+                spacer(),
+                primary("Retry removal", |s, _| s.retry_credential_cleanup()).key("retry-removal").autofocus(),
+            ])),
+        ),
+        Dialog::Settings => crate::settings::panel(s),
         Dialog::Commands => commands(s),
         Dialog::Import => import(s),
         Dialog::Preview => preview(s),
@@ -33,7 +56,7 @@ pub fn panel(s: &State, overlays: &mut Vec<El>) -> Option<El> {
             let mut content = col().gap(8.).children([
                 bold(&format!("{} · {}", r.method, r.name), 14., INK).truncate_middle(),
                 hint(&format!("{} · {original}", r.folder)),
-                hint("Restore opens a separate unsaved copy without sending. Close to decide later with Ctrl+K → Recover drafts."),
+                hint(key_hint!("Restore opens a separate unsaved copy without sending. Close to decide later with ", "K", " → Recover drafts.")),
             ]);
             if row.omitted { content = content.child(label("Unsafe or inactive fields were omitted. Review before sending.", 12., WARNING).wrap_anywhere()); }
             frame("Recover unsaved request?", 500., content, Some(line(8.).children([
@@ -404,7 +427,11 @@ fn deletion(s: &State) -> El {
         } else {
             "This moves the request, its versions and linked examples to Trash."
         }),
-        hint("Use Undo right away or open Trash with Ctrl+K to restore later."),
+        hint(key_hint!(
+            "Use Undo right away or open Trash with ",
+            "K",
+            " to restore later."
+        )),
     ]);
     let actions = line(8.).justify_end().children([
         cancel().autofocus(),
@@ -471,6 +498,36 @@ fn production(s: &State) -> El {
         "Confirm production request",
         480.,
         content.child(hint(&message)),
+        Some(actions),
+    )
+}
+
+fn unsaved_secrets(s: &State, leave: crate::state::Leave) -> El {
+    use crate::state::Leave;
+    let discard = match leave {
+        Leave::Quit => "Quit without saving",
+        Leave::Create | Leave::Switch => "Switch without saving",
+        Leave::Delete => "Continue deletion",
+        Leave::Restart => "Restart without saving",
+    };
+    let mut actions = line(8.).children([
+        secondary("Keep editing", State::dismiss).autofocus(),
+        spacer(),
+        action(button(discard, None), discard, State::leave_without_secrets).key("discard-secrets"),
+    ]);
+    let content = if s.owns_workspace() {
+        actions = actions.child(primary("Retry", |s, _| s.retry_secrets()).key("retry-secrets"));
+        col().gap(8.).children([
+            hint("The system keyring is unavailable. Leaving this workspace discards unsaved secrets and may leave old credentials in the keyring."),
+            hint("Unlock the keyring and retry to save your changes."),
+        ])
+    } else {
+        col().child(hint("This session is read-only. Leaving or reopening this workspace discards the secrets you entered."))
+    };
+    frame(
+        "Secret changes couldn’t be saved",
+        550.,
+        content,
         Some(actions),
     )
 }
@@ -545,81 +602,18 @@ fn unsaved(s: &State) -> El {
     frame(title, 480., content, Some(actions))
 }
 
-fn settings(s: &State) -> El {
-    let appearance = segmented(
-        crate::appearance::Appearance::CHOICES.map(|(choice, name)| {
-            action(segment(name, s.appearance == choice), name, move |s, tx| {
-                s.set_appearance(choice, tx);
-            })
-        }),
-    );
-    let content = col().gap(12.).children([
-        line(10.).children([label("Appearance", 13., INK), spacer(), appearance]),
-        hint("Appearance changes immediately for all workspaces."),
-        input(s, "Request timeout in seconds (1–3600)", "30"),
-        checkbox(s, "Keep request history on this device"),
-        if s.check {
-            hint("History keeps the method, time, status and size of your last 500 requests.")
-        } else {
-            label(
-                "Saving with history off clears the existing history.",
-                12.,
-                WARNING,
-            )
-            .wrap_anywhere()
-        },
-    ]);
-    let mut release = line(8.)
-        .child(label(
-            concat!("Aether ", env!("CARGO_PKG_VERSION")),
-            13.,
-            INK,
-        ))
-        .child(spacer());
-    let updater = &s.updater;
-    let mut content = content;
-    if updater.managed {
-        use crate::state::updates::Action;
-        if updater.busy {
-            release = release.child(hint("Checking for updates…"));
-        } else if !updater.restart {
-            let enable = !updater.automatic;
-            release = release.children([
-                secondary(
-                    if enable {
-                        "Enable auto-updates"
-                    } else {
-                        "Disable auto-updates"
-                    },
-                    move |s| s.update_app(Action::Automatic(enable)),
-                ),
-                secondary("Update now", |s| s.update_app(Action::Install)),
-            ]);
-        }
-        content = content.child(release);
-        if !updater.message.is_empty() && !updater.busy {
-            content = content.child(hint(&updater.message));
-        } else if !updater.busy {
-            content = content.child(hint(
-                "Auto-updates install signed GitHub releases at startup.",
-            ));
-        }
-    } else {
-        content = content.child(release);
-    }
-    frame("Settings", 470., content, Some(footer("Save changes")))
-}
-
-const COMMANDS: [(&str, &str, &str); 37] = [
-    ("New request", "plus", "Ctrl+T"),
-    ("Save", "save", "Ctrl+S"),
-    ("Send or cancel", "arrow", "Ctrl+Enter"),
-    ("Import", "import", "Ctrl+I"),
-    ("Environments", "sliders", "Ctrl+E"),
-    ("Collection runner", "play", "Ctrl+R"),
-    ("Find response", "search", "Ctrl+F"),
+const COMMANDS: [(&str, &str, &str); 39] = [
+    ("New request", "plus", key_hint!("T")),
+    ("Save", "save", key_hint!("S")),
+    ("Send or cancel", "arrow", key_hint!("Enter")),
+    ("Run collection", "play", key_hint!("Enter")),
+    ("Cancel run", "x", "Esc"),
+    ("Import", "import", key_hint!("I")),
+    ("Environments", "sliders", key_hint!("E")),
+    ("Collection runner", "play", key_hint!("R")),
+    ("Find response", "search", key_hint!("F")),
     ("History", "history", ""),
-    ("Reopen closed request", "history", "Ctrl+Shift+T"),
+    ("Reopen closed request", "history", key_hint!("Shift+T")),
     ("Open local example", "local", ""),
     ("New GraphQL request", "code", ""),
     ("New gRPC request", "protocol", ""),
@@ -645,9 +639,9 @@ const COMMANDS: [(&str, &str, &str); 37] = [
     ("Request settings", "sliders", ""),
     ("Console", "terminal", ""),
     ("Protocols", "protocol", ""),
-    ("Toggle sidebar", "panel", "Ctrl+B"),
-    ("Response timings", "clock", "Ctrl+Shift+I"),
-    ("GraphQL schema", "code", "Ctrl+J"),
+    ("Toggle sidebar", "panel", key_hint!("B")),
+    ("Response timings", "clock", key_hint!("Shift+I")),
+    ("GraphQL schema", "code", key_hint!("J")),
 ];
 
 #[derive(Clone)]
@@ -681,6 +675,7 @@ fn results(s: &State) -> Vec<(String, &'static str, String, Destination)> {
     let needle = s.input.trim().to_lowercase();
     let mut rows: Vec<_> = COMMANDS
         .into_iter()
+        .filter(|(name, _, _)| s.offers_command(name))
         .filter(|(name, _, _)| name.to_lowercase().contains(&needle))
         .map(|(name, glyph, key)| (name.into(), glyph, key.into(), Destination::Command(name)))
         .collect();
@@ -762,14 +757,15 @@ pub fn navigate(s: &mut State, key: rune::Key, tx: &mut Tx) -> bool {
     true
 }
 fn commands(s: &State) -> El {
-    let query = fields::input(
+    let query = fields::input_tx(
         s,
         "command-query",
         &s.input,
         "Search requests, folders, environments and commands",
-        |s, v| {
+        |s, v, tx| {
             s.input = v;
             s.command_index = 0;
+            tx.scroll_to_instant("command-list", 0., 0.);
         },
     )
     .autofocus();
@@ -891,18 +887,34 @@ fn preview(s: &State) -> El {
             Some(line(0.).justify_end().child(cancel())),
         );
     };
+    const PAGE: usize = 50;
     let count = data.requests.len();
     let warnings = data.warnings.len();
+    let folders = data.folders.len();
+    let variables = data
+        .environment
+        .as_ref()
+        .map_or(0, |env| env.variables.len());
+    let total = warnings + count + folders + variables;
+    let pages = total.div_ceil(PAGE).max(1);
+    let page = s.import_page.min(pages - 1);
+    let start = page * PAGE;
+    let end = (start + PAGE).min(total);
+    // Slice before building elements. Folder rows include parents and empty folders.
+    let visible = |offset: usize, len: usize| {
+        start.saturating_sub(offset).min(len)..end.saturating_sub(offset).min(len)
+    };
     let mut items = col().gap(6.);
-    for (i, warning) in data.warnings.iter().enumerate() {
+    for i in visible(0, warnings) {
         items = items.child(
-            label(warning, 12., WARNING)
+            label(&data.warnings[i], 12., WARNING)
                 .wrap_anywhere()
                 .key(format!("warning-{i}")),
         );
     }
-    if let Some(env) = &data.environment {
-        for (i, v) in env.variables.iter().enumerate() {
+    let (title, summary, note, action) = if let Some(env) = &data.environment {
+        for i in visible(warnings, variables) {
+            let v = &env.variables[i];
             items = items.child(
                 line(8.)
                     .key(format!("import-var-{i}"))
@@ -919,68 +931,98 @@ fn preview(s: &State) -> El {
                     )),
             );
         }
-        let content = col().gap(10.).children([
-            bold(
-                &format!("{} · {} variables", env.name, env.variables.len()),
-                13.,
-                INK,
-            )
-            .truncate(),
-            text_box(items),
-            hint("Import creates a new environment. Plain text values are saved locally."),
-        ]);
-        return frame("Review environment", 650., content, Some(footer("Import")));
-    }
-    if warnings > 0 && count > 0 {
-        items = items.child(el().h(1.).my(5.).fill(rgb(EDGE)));
-    }
-    for (i, r) in data.requests.iter().enumerate() {
-        let color = method_color(&r.method);
-        let entry = line(8.)
-            .key(format!("import-item-{i}"))
-            .h(23.)
-            .child(mono(&r.method, 12., color).w(58.))
-            .child(label(&r.name, 13., INK).truncate())
-            .child(spacer())
-            .child(label(&r.folder, 12., MUT).max_w(250.).truncate_middle());
-        items = items.child(entry);
-    }
-    for (i, folder) in data.folders.iter().enumerate() {
-        if !data.requests.iter().any(|r| r.folder == *folder) {
+        (
+            "Review environment",
+            format!(
+                "{variables} variables   ·   {warnings} warnings   ·   {}",
+                env.name
+            ),
+            "Import creates a new environment. Plain text values are saved locally.",
+            "Import",
+        )
+    } else {
+        for i in visible(warnings, count) {
+            let r = &data.requests[i];
+            items = items.child(
+                line(8.)
+                    .key(format!("import-item-{i}"))
+                    .h(23.)
+                    .child(mono(&r.method, 12., method_color(&r.method)).w(58.))
+                    .child(label(&r.name, 13., INK).truncate())
+                    .child(spacer())
+                    .child(label(&r.folder, 12., MUT).max_w(250.).truncate_middle()),
+            );
+        }
+        for i in visible(warnings + count, folders) {
             items = items.child(
                 line(8.)
                     .key(format!("preview-folder-{i}"))
                     .h(24.)
                     .child(icon("folder", 14., MUT))
-                    .child(label(folder, 13., SOFT).truncate_middle()),
+                    .child(label(&data.folders[i], 13., SOFT).truncate_middle()),
             );
         }
-    }
-    let examples: usize = data.examples.values().map(Vec::len).sum();
-    let counts = format!(
-        "{count} request{}   ·   {examples} examples   ·   {warnings} warning{}",
-        if count == 1 { "" } else { "s" },
-        if warnings == 1 { "" } else { "s" }
-    );
-    let collection = s
-        .input
-        .trim_start_matches(['\u{feff}', ' ', '\n', '\r', '\t'])
-        .starts_with(['{', '[']);
-    let content = col().gap(10.).children([
-        bold(&counts, 13., INK),
-        text_box(items),
-        hint(if collection {
-            "Import saves these requests to your workspace. Unmarked values are stored as plain text."
+        let examples: usize = data.examples.values().map(Vec::len).sum();
+        let (note, action) = if folders > 0 {
+            (
+                "Import saves all requests and folders. Unmarked values are stored as plain text.",
+                "Import",
+            )
+        } else if count > 1 {
+            (
+                "All requests open as unsaved drafts. Review them before sending.",
+                "Open drafts",
+            )
         } else {
-            "The request opens as an unsaved draft. Review it before sending."
-        }),
-    ]);
-    let buttons = if count > 0 || !data.folders.is_empty() {
-        footer(if collection { "Import" } else { "Open draft" })
-    } else {
-        line(0.).justify_end().child(cancel())
+            (
+                "The request opens as an unsaved draft. Review it before sending.",
+                "Open draft",
+            )
+        };
+        (
+            "Review import",
+            format!(
+                "{count} request{}   ·   {folders} folder{}   ·   {examples} examples   ·   {warnings} warning{}",
+                if count == 1 { "" } else { "s" },
+                if folders == 1 { "" } else { "s" },
+                if warnings == 1 { "" } else { "s" }
+            ),
+            note,
+            action,
+        )
     };
-    frame("Review import", 650., content, Some(buttons))
+    let content = col().gap(10.).children([
+        bold(&summary, 13., INK).truncate(),
+        text_box(items).key(format!("import-page-{page}")),
+        hint(note),
+    ]);
+    let mut buttons = line(8.);
+    if pages > 1 {
+        let jump = |name: &str, key: &str, target: usize| {
+            secondary(name, move |s| s.import_page = target)
+                .key(key)
+                .disabled(page == target)
+        };
+        if pages > 2 {
+            buttons = buttons.child(jump("First", "import-first", 0));
+        }
+        buttons = buttons
+            .child(jump("Previous", "import-previous", page.saturating_sub(1)))
+            .child(label(&format!("Page {} of {pages}", page + 1), 12., MUT))
+            .child(jump("Next", "import-next", (page + 1).min(pages - 1)));
+        if pages > 2 {
+            buttons = buttons.child(jump("Last", "import-last", pages - 1));
+        }
+        let requests_page = warnings / PAGE;
+        if count > 0 && requests_page > 1 && requests_page < pages - 1 {
+            buttons = buttons.child(jump("Requests", "import-requests", requests_page));
+        }
+    }
+    buttons = buttons.child(spacer()).child(cancel());
+    if data.environment.is_some() || count > 0 || folders > 0 {
+        buttons = buttons.child(primary(action, confirm));
+    }
+    frame(title, 650., content, Some(buttons))
 }
 
 fn export_picker(s: &State) -> El {
@@ -1047,6 +1089,21 @@ fn export(s: &State) -> El {
                 s.refresh_export();
             },
         ));
+    }
+    if s.check && s.responses.exporting() {
+        return frame(
+            "Export",
+            650.,
+            col()
+                .gap(10.)
+                .child(options)
+                .child(text_box(label("Loading examples…", 13., MUT))),
+            Some(
+                line(8.)
+                    .justify_end()
+                    .child(secondary("Close", |s| s.dismiss())),
+            ),
+        );
     }
     let text = mono(selected_export(s), 12., SOFT)
         .wrap_anywhere()

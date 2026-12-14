@@ -69,7 +69,11 @@ fn breadcrumb(s: &State, narrow: bool, overlays: &mut Vec<El>) -> El {
         path = path.child(
             caption("Unsaved", 12., 500., GOLD)
                 .key("request-unsaved")
-                .help("This request has not been saved yet. Press Ctrl+S to choose a name and collection."),
+                .help(key_hint!(
+                    "This request has not been saved yet. Press ",
+                    "S",
+                    " to choose a name and collection."
+                )),
         );
     } else if s.tab().dirty {
         path = path.child(dot(GOLD).key("request-dirty").help("Unsaved changes"));
@@ -141,7 +145,7 @@ fn breadcrumb(s: &State, narrow: bool, overlays: &mut Vec<El>) -> El {
     );
     let save = button("Save", (!narrow).then_some("save"))
         .key("save")
-        .help("Save request  Ctrl+S")
+        .help(key_hint!("Save request  ", "S"))
         .hover_fill(rgb(RAISED));
     let maximized = s.tab().pane == crate::state::Pane::Request;
     let label = if maximized {
@@ -257,7 +261,7 @@ fn action(s: &State, blocked: bool, overlays: &mut Vec<El>) -> El {
         .hover_fill(rgb(PRIMARY_HOVER))
         .child(
             click(
-                send.help("Send request  Ctrl+Enter"),
+                send.help(key_hint!("Send request  ", "Enter")),
                 "Send request",
                 State::send,
             )
@@ -353,23 +357,32 @@ fn method(s: &State, overlays: &mut Vec<El>) -> El {
         .border_sides([0., 1., 0., 0.], rgb(OUTLINE))
 }
 
-fn highlights(value: &str, missing: &[String]) -> Vec<TextHighlight> {
+fn references(value: &str) -> impl Iterator<Item = (std::ops::Range<usize>, &str)> {
     let mut tail = value;
-    let mut out = vec![];
-    while let Some((_, start)) = tail.split_once("{{") {
-        let Some((name, rest)) = start.split_once("}}") else {
-            break;
-        };
+    std::iter::from_fn(move || {
+        let (_, start) = tail.split_once("{{")?;
+        let (name, rest) = start.split_once("}}")?;
         let range = value.len() - start.len() - 2..value.len() - rest.len();
-        let (bg, fg) = if missing.iter().any(|m| m == name.trim()) {
-            (WARNING_BG, WARNING)
-        } else {
-            (VAR_BG, VAR)
-        };
-        out.push(TextHighlight::new(range, rgb(bg)).color(rgb(fg)).pad(2.));
         tail = rest;
-    }
-    out
+        Some((range, name.trim()))
+    })
+}
+
+fn has_missing_reference(value: &str, missing: &[String]) -> bool {
+    !missing.is_empty() && references(value).any(|(_, name)| missing.iter().any(|m| m == name))
+}
+
+fn highlights(value: &str, missing: &[String]) -> Vec<TextHighlight> {
+    references(value)
+        .map(|(range, name)| {
+            let (bg, fg) = if missing.iter().any(|m| m == name) {
+                (WARNING_BG, WARNING)
+            } else {
+                (VAR_BG, VAR)
+            };
+            TextHighlight::new(range, rgb(bg)).color(rgb(fg)).pad(2.)
+        })
+        .collect()
 }
 
 fn url(s: &State, missing: &[String], overlays: &mut Vec<El>, compact: bool) -> El {
@@ -448,20 +461,24 @@ fn sections(s: &State, missing: &[String], compact: bool) -> El {
         let n = rows.iter().filter(|r| r.enabled).count();
         (n > 0).then(|| badge(&n.to_string()))
     };
-    let scheme = if r.auth == Auth::Inherit {
+    let (scheme, key, value) = if r.auth == Auth::Inherit {
         s.ws.inherited_auth(&r.folder)
-            .map_or(Auth::None, |(_, a)| a.scheme)
+            .map_or((Auth::None, "", ""), |(_, a)| {
+                (a.scheme, a.key.as_str(), a.value.as_str())
+            })
     } else {
-        r.auth
+        (r.auth, r.auth_key.as_str(), r.auth_value.as_str())
     };
     // Counts for row tables; one neutral dot for "configured" elsewhere.
     // Colour is kept for outcomes: a warning, or passing tests.
     let auth = if scheme == Auth::None {
         None
-    } else if missing.is_empty() {
-        Some(dot(SOFT))
-    } else {
+    } else if has_missing_reference(value, missing)
+        || (scheme != Auth::Bearer && has_missing_reference(key, missing))
+    {
         Some(icon("warn", 14., WARNING))
+    } else {
+        Some(dot(SOFT))
     };
     let mut tabs = line(if compact { 9. } else { 16. })
         .h(32.)
@@ -652,7 +669,7 @@ fn row_field(
             }
         })
     };
-    let conceal = column == 1 && model::sensitive(&data.key);
+    let conceal = column == 1 && sensitive_key(&data.key);
     let mut field = if conceal {
         fields::secret(s, &id, value, title, change).revealed(is_reference(value))
     } else {
@@ -815,6 +832,11 @@ fn grid(s: &State, table: Table, missing: &[String], height: f32) -> El {
     grid.child(head.child(paging)).child(rows)
 }
 
+// A templated name may resolve to a credential field at send time.
+pub(crate) fn sensitive_key(name: &str) -> bool {
+    model::sensitive(name) || name.contains("{{")
+}
+
 // Only a single variable name can be shown unmasked. Literal API keys,
 // passwords and composite values always stay in Rune's secure input mode.
 fn is_reference(text: &str) -> bool {
@@ -826,7 +848,7 @@ fn is_reference(text: &str) -> bool {
                 && name
                     .trim()
                     .chars()
-                    .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'))
+                    .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ' '))
         })
 }
 
@@ -1015,9 +1037,12 @@ pub(crate) fn authorization(
         })
         .text_highlights(highlights(key, missing));
         values = values.child(
-            labeled(title, framed(submit(field), false))
-                .grow(1.)
-                .min_w(0.),
+            labeled(
+                title,
+                framed(submit(field), has_missing_reference(key, missing)),
+            )
+            .grow(1.)
+            .min_w(0.),
         );
     }
     let title = match scheme {
@@ -1025,7 +1050,7 @@ pub(crate) fn authorization(
         Auth::Bearer => "Token",
         _ => "Key value",
     };
-    let invalid = missing.iter().any(|m| value.contains(m));
+    let invalid = has_missing_reference(value, missing);
     let field_key = if folder {
         "folder-auth-value"
     } else {
@@ -1096,46 +1121,33 @@ fn format_json(s: &mut State) {
 // raw text, the body wins over stale part metadata (matching collection
 // export) and the rows are re-derived from it on the next row edit.
 fn form_rows(body: &str) -> Vec<(String, String)> {
-    url::form_urlencoded::parse(body.as_bytes())
-        .map(|(key, value)| (key.into_owned(), value.into_owned()))
-        .collect()
+    model::form_fields(body).collect()
 }
 
-fn encode_form_rows(rows: &[(String, String)]) -> String {
-    let mut encoded = url::form_urlencoded::Serializer::new(String::new());
-    for (key, value) in rows {
-        encoded.append_pair(key, value);
+fn encode_form_rows(parts: &[Part]) -> String {
+    let mut body = String::new();
+    for part in parts.iter().filter(|part| part.enabled) {
+        if !body.is_empty() {
+            body.push('&');
+        }
+        body.push_str(&model::encode_form_component(&part.name));
+        body.push('=');
+        body.push_str(&model::encode_form_component(&part.value));
     }
-    // Keep {{variable}} references expandable at send time, mirroring the
-    // model query encoding. A literal "%7B%7B" in a value is percent-encoded
-    // first, so it cannot be mistaken for a restored reference.
-    encoded
-        .finish()
-        .replace("%7B%7B", "{{")
-        .replace("%7D%7D", "}}")
+    body
 }
 
 fn sync_form_body(r: &mut Request) {
-    let rows: Vec<(String, String)> = r
-        .parts
-        .iter()
-        .filter(|part| part.enabled)
-        .map(|part| (part.name.clone(), part.value.clone()))
-        .collect();
-    r.body = encode_form_rows(&rows);
+    r.body = encode_form_rows(&r.parts);
 }
 
-fn effective_form_parts(r: &Request) -> Vec<Part> {
-    let encoded = encode_form_rows(
-        &r.parts
-            .iter()
-            .filter(|part| part.enabled)
-            .map(|part| (part.name.clone(), part.value.clone()))
-            .collect::<Vec<_>>(),
-    );
-    if !r.parts.is_empty() && encoded == r.body {
-        r.parts.clone()
-    } else {
+// An edit to the raw body invalidates row metadata. Borrow synchronized rows
+// so moving the caret doesn't clone every name, value and disabled field.
+fn effective_form_parts(r: &Request) -> std::borrow::Cow<'_, [Part]> {
+    if !r.parts.is_empty() && encode_form_rows(&r.parts) == r.body {
+        return std::borrow::Cow::Borrowed(&r.parts);
+    }
+    std::borrow::Cow::Owned(
         form_rows(&r.body)
             .into_iter()
             .map(|(name, value)| Part {
@@ -1144,13 +1156,20 @@ fn effective_form_parts(r: &Request) -> Vec<Part> {
                 enabled: true,
                 ..Default::default()
             })
-            .collect()
+            .collect(),
+    )
+}
+
+fn form_parts_mut(r: &mut Request) -> &mut Vec<Part> {
+    if let std::borrow::Cow::Owned(rows) = effective_form_parts(r) {
+        r.parts = rows;
     }
+    &mut r.parts
 }
 
 fn edit_form_part(s: &mut State, index: usize, change: impl FnOnce(&mut Part)) {
     s.edit(|r| {
-        let mut rows = effective_form_parts(r);
+        let rows = form_parts_mut(r);
         if index == rows.len() {
             rows.push(Part {
                 enabled: true,
@@ -1160,18 +1179,16 @@ fn edit_form_part(s: &mut State, index: usize, change: impl FnOnce(&mut Part)) {
         if let Some(part) = rows.get_mut(index) {
             change(part);
         }
-        r.parts = rows;
         sync_form_body(r);
     });
 }
 
 fn remove_form_part(s: &mut State, index: usize) {
     s.edit(|r| {
-        let mut rows = effective_form_parts(r);
+        let rows = form_parts_mut(r);
         if index < rows.len() {
             rows.remove(index);
         }
-        r.parts = rows;
         sync_form_body(r);
     });
 }
@@ -1237,24 +1254,22 @@ pub(crate) fn choose_into(s: &mut State, current: &str, assign: impl FnOnce(&mut
     }
 }
 
-fn graphql_payload(query: &str, variables: &str) -> Result<String, String> {
-    let mut envelope = serde_json::Map::new();
-    envelope.insert("query".into(), serde_json::Value::String(query.to_owned()));
+fn parse_graphql_variables(variables: &str) -> Result<Option<serde_json::Value>, String> {
     let variables = variables.trim();
-    if !variables.is_empty() {
-        let parsed: serde_json::Value = serde_json::from_str(variables).map_err(|e| {
-            format!(
-                "Variables are not valid JSON at line {}, column {}.",
-                e.line(),
-                e.column()
-            )
-        })?;
-        if !parsed.is_object() {
-            return Err("GraphQL variables must be a JSON object.".into());
-        }
-        envelope.insert("variables".into(), parsed);
+    if variables.is_empty() {
+        return Ok(None);
     }
-    Ok(serde_json::Value::Object(envelope).to_string())
+    let parsed: serde_json::Value = serde_json::from_str(variables).map_err(|e| {
+        format!(
+            "Variables are not valid JSON at line {}, column {}.",
+            e.line(),
+            e.column()
+        )
+    })?;
+    if !parsed.is_object() {
+        return Err("GraphQL variables must be a JSON object.".into());
+    }
+    Ok(Some(parsed))
 }
 
 /// Split an existing JSON body envelope back into query and variables fields.
@@ -1271,23 +1286,26 @@ pub(crate) fn graphql_parts(body: &str) -> Option<(String, String)> {
 }
 
 pub fn valid_graphql(t: &crate::state::Tab) -> bool {
-    !t.graphql || graphql_payload(&t.graphql_query, &t.graphql_variables).is_ok()
+    !t.graphql || parse_graphql_variables(&t.graphql_variables).is_ok()
 }
 pub(crate) fn sync_graphql(s: &mut State) {
     let tab = s.tab();
-    let Ok(payload) = graphql_payload(&tab.graphql_query, &tab.graphql_variables) else {
+    let Ok(variables) = parse_graphql_variables(&tab.graphql_variables) else {
         s.tab_mut().dirty = true;
         return;
     };
-    let mut envelope: serde_json::Map<_, _> = serde_json::from_str(&payload).unwrap();
-    if let Ok(serde_json::Value::Object(old)) = serde_json::from_str(&tab.request.body)
-        && old.contains_key("query")
-    {
-        for (k, v) in old {
-            if k != "query" && k != "variables" {
-                envelope.insert(k, v);
-            }
-        }
+    let mut envelope = match serde_json::from_str(&tab.request.body) {
+        Ok(serde_json::Value::Object(old)) if old.contains_key("query") => old,
+        _ => serde_json::Map::new(),
+    };
+    envelope.insert(
+        "query".into(),
+        serde_json::Value::String(tab.graphql_query.clone()),
+    );
+    if let Some(value) = variables {
+        envelope.insert("variables".into(), value);
+    } else {
+        envelope.remove("variables");
     }
     s.edit(|r| {
         r.body_kind = Body::Json;
@@ -1306,6 +1324,7 @@ fn enter_graphql(s: &mut State) {
     if s.tab().graphql {
         return;
     }
+    select_body_kind(s, Body::Json);
     let loaded = graphql_parts(&s.tab().request.body);
     let has_draft =
         !s.tab().graphql_query.trim().is_empty() || !s.tab().graphql_variables.trim().is_empty();
@@ -1322,11 +1341,8 @@ fn enter_graphql(s: &mut State) {
     if !s.tab().request.graphql {
         s.edit(|r| r.graphql = true);
     }
-    if has_draft {
+    if loaded.is_none() && has_draft {
         sync_graphql(s);
-    } else if s.tab().request.body_kind != Body::Json {
-        // A non-GraphQL body is left in place until the query is first edited.
-        s.edit(|r| r.body_kind = Body::Json);
     }
 }
 
@@ -1449,8 +1465,9 @@ fn form_grid(s: &State, missing: &[String]) -> El {
                 0 => edit_form_part(s, i, |part| part.name = v),
                 _ => edit_form_part(s, i, |part| part.value = v),
             };
-            let field = if column == 1 && model::sensitive(&part.name) {
+            let field = if column == 1 && sensitive_key(&part.name) {
                 fields::secret(s, &format!("form-{i}-{column}"), text, title, change)
+                    .revealed(is_reference(text))
             } else {
                 fields::input(s, &format!("form-{i}-{column}"), text, title, change)
             }
@@ -1463,7 +1480,10 @@ fn form_grid(s: &State, missing: &[String]) -> El {
             .center()
             .radius(4.)
             .hover_fill(rgb(HOVER))
-            .key(format!("form-{}", if sentinel { "add" } else { "remove" }));
+            .key(format!(
+                "form-{}-{i}",
+                if sentinel { "add" } else { "remove" }
+            ));
         let action = if sentinel {
             button
                 .role("button")
@@ -1616,7 +1636,7 @@ fn multipart_grid(s: &State, missing: &[String], overlays: &mut Vec<El>) -> El {
             .press_fill(rune::Color::TRANSPARENT);
         entry = entry.child(multipart_cell(kind, 1));
         let mut value = line(10.).min_w(0.).grow(1.);
-        let field = if !part.file && model::sensitive(&part.name) {
+        let field = if !part.file && sensitive_key(&part.name) {
             fields::secret(
                 s,
                 &format!("part-{i}-value"),
@@ -1624,6 +1644,7 @@ fn multipart_grid(s: &State, missing: &[String], overlays: &mut Vec<El>) -> El {
                 "Value",
                 move |s, v| edit_part(s, i, |part| part.value = v),
             )
+            .revealed(is_reference(&part.value))
         } else {
             fields::input(
                 s,
@@ -1667,7 +1688,10 @@ fn multipart_grid(s: &State, missing: &[String], overlays: &mut Vec<El>) -> El {
             .center()
             .radius(4.)
             .hover_fill(rgb(HOVER))
-            .key(format!("part-{}", if sentinel { "add" } else { "remove" }));
+            .key(format!(
+                "part-{}-{i}",
+                if sentinel { "add" } else { "remove" }
+            ));
         let action = if sentinel {
             button
                 .role("button")
@@ -1733,7 +1757,7 @@ fn binary_body(s: &State) -> El {
 
 fn graphql_body(s: &State, missing: &[String]) -> El {
     let tab = s.tab();
-    let variables_error = graphql_payload(&tab.graphql_query, &tab.graphql_variables).err();
+    let variables_error = parse_graphql_variables(&tab.graphql_variables).err();
     let mut query = fields::multiline(
         s,
         "graphql-query",
@@ -1783,7 +1807,7 @@ fn graphql_body(s: &State, missing: &[String]) -> El {
                 .child(caption("Query", 12., 510., SOFT))
                 .child(spacer())
                 .child(click(
-                    button("Schema · Ctrl+J", None).key("graphql-schema"),
+                    button(key_hint!("Schema · ", "J"), None).key("graphql-schema"),
                     "Explore schema and complete field",
                     crate::schema::open,
                 )),
@@ -1928,7 +1952,7 @@ fn body(s: &State, missing: &[String], room: f32, width: f32, overlays: &mut Vec
                 if form_raw {
                     body_text(
                         s,
-                        "body-form-raw",
+                        "body-form-text",
                         "name=Sam&role=member",
                         false,
                         missing,
@@ -2007,6 +2031,9 @@ pub fn editor(
 }
 
 #[cfg(test)]
+mod runtime_tests;
+
+#[cfg(test)]
 mod tests {
     #[test]
     fn grid_reserves_a_blank_row_and_caps_at_complete_rows() {
@@ -2050,13 +2077,44 @@ mod tests {
     }
 
     #[test]
+    fn auth_warning_matches_whole_variable_names_only() {
+        let missing = ["id".into()];
+        assert!(!has_missing_reference("{{client_id}}", &missing));
+        assert!(!has_missing_reference("literal-id", &missing));
+        assert!(has_missing_reference("{{client_id}}:{{ id }}", &missing));
+    }
+
+    #[test]
+    fn reentering_graphql_leaves_an_existing_envelope_intact() {
+        let mut s = State::default();
+        new_graphql(&mut s);
+        s.tab_mut().graphql_query = "query { id }".into();
+        sync_graphql(&mut s);
+        select_body_kind(&mut s, Body::Json);
+        let body = r#"{ "query": "query { name }", "variables": null, "extensions": {} }"#;
+        s.edit(|r| r.body = body.into());
+        enter_graphql(&mut s);
+        assert_eq!(s.tab().request.body, body);
+        assert_eq!(s.tab().graphql_query, "query { name }");
+    }
+
+    #[test]
     fn form_rows_round_trip_through_url_encoding() {
         let rows = vec![
             ("a b".to_owned(), "x&y=z".to_owned()),
             ("token".to_owned(), "{{api_token}}".to_owned()),
             ("empty".to_owned(), String::new()),
         ];
-        let encoded = encode_form_rows(&rows);
+        let parts = rows
+            .iter()
+            .map(|(name, value)| Part {
+                name: name.clone(),
+                value: value.clone(),
+                enabled: true,
+                ..Default::default()
+            })
+            .collect::<Vec<_>>();
+        let encoded = encode_form_rows(&parts);
         assert_eq!(encoded, "a+b=x%26y%3Dz&token={{api_token}}&empty=");
         assert_eq!(form_rows(&encoded), rows);
         assert!(form_rows("").is_empty());
@@ -2142,17 +2200,25 @@ mod tests {
         assert_eq!(graphql_parts(r#"{"query":"q"}"#).unwrap().1, "");
         assert_eq!(graphql_parts(r#"{"id":1}"#), None);
         assert_eq!(graphql_parts("not json"), None);
+        let mut s = State::default();
+        new_graphql(&mut s);
+        s.tab_mut().graphql_query = "q".into();
+        s.tab_mut().graphql_variables = r#"{"id":1}"#.into();
+        sync_graphql(&mut s);
         assert_eq!(
-            graphql_payload("q", "{\"id\":1}").unwrap(),
+            s.tab().request.body,
             r#"{"query":"q","variables":{"id":1}}"#
         );
-        assert_eq!(graphql_payload("q", "  ").unwrap(), r#"{"query":"q"}"#);
-        assert!(graphql_payload("q", "{oops").is_err());
+        s.tab_mut().graphql_variables = "  ".into();
+        sync_graphql(&mut s);
+        assert_eq!(s.tab().request.body, r#"{"query":"q"}"#);
+        assert!(parse_graphql_variables("{oops").is_err());
     }
 
     #[test]
     fn reveal_a_variable_name_but_never_a_composite_secret() {
         assert!(is_reference("{{ api_token }}"));
+        assert!(is_reference("{{café name}}"));
         assert!(!is_reference("{{name}}literal{{part}}"));
         assert!(!is_reference("{{name}} tail"));
         assert!(!is_reference("raw"));

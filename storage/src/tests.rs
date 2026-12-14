@@ -19,6 +19,11 @@ fn fixture() -> Workspace {
         ..Request::default()
     };
     Workspace {
+        preferences: model::Preferences {
+            wrap: true,
+            restore_tabs: false,
+            ..Default::default()
+        },
         trash: vec![],
         pending_purge: vec![],
         folders: vec!["Accounts/Users".into(), "Empty".into()],
@@ -165,12 +170,38 @@ fn workspace_database_must_not_follow_a_file_link() {
 }
 
 #[test]
+fn registered_open_never_creates_an_unknown_workspace() {
+    let root = tempdir().unwrap();
+    let error = Store::open_registered(root.path(), "missing")
+        .err()
+        .unwrap();
+    assert!(error.contains("no longer exists"));
+    assert!(!root.path().join("workspaces").exists());
+    let store = Store::open_registered(root.path(), DEFAULT_WORKSPACE).unwrap();
+    assert_eq!(store.directory(), root.path());
+}
+
+#[test]
 fn simultaneous_writers_are_rejected_until_the_owner_exits() {
     let root = tempdir().unwrap();
     let owner = Store::open_in(root.path()).unwrap();
     assert!(Store::open_in(root.path()).is_err());
     drop(owner);
     assert!(Store::open_in(root.path()).is_ok());
+}
+
+#[cfg(unix)]
+#[test]
+fn closing_workspace_releases_lock_even_with_a_duplicated_handle() {
+    let root = tempdir().unwrap();
+    let owner = Store::open_in(root.path()).unwrap();
+    let inherited = owner._writer_lock.0.try_clone().unwrap();
+    assert!(Store::open_in(root.path()).is_err());
+    drop(owner);
+    let reopened = Store::open_in(root.path()).unwrap();
+    drop(inherited);
+    assert!(Store::open_in(root.path()).is_err());
+    drop(reopened);
 }
 
 #[test]

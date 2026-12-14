@@ -5,9 +5,10 @@
 //!
 //! Bound each page by bytes and lines so even single-line JSON stays usable.
 //! Hex, Base64 and lossy-text previews are generated a page at a time from
-//! the captured bytes; searching jumps between the pages that contain
-//! matches instead of filtering lines away (see `preview.rs`).
+//! the captured bytes. Find reveals the selected match within its page.
 
+mod events;
+pub use events::Events;
 mod explorer;
 mod media;
 pub use media::Media;
@@ -16,9 +17,9 @@ mod preview;
 use crate::{State, fields, ui::*};
 use preview::{
     B64_BYTES_PER_LINE, B64_PAGE_BYTES, EffectiveKind, HEX_BYTES_PER_LINE, HEX_PAGE_BYTES, Mode,
-    PAGE_BYTES, PAGE_LINES, XPathError, align_down, first_lines,
+    PAGE_BYTES, PAGE_LINES, XPathError, align_down,
 };
-use std::borrow::Cow;
+use std::{borrow::Cow, cell::RefCell, sync::Arc};
 
 /// Bars shown in the timing chart (design/05: "Last 40 requests").
 const HISTORY_BARS: usize = 40;
@@ -39,6 +40,8 @@ pub struct Options {
     /// last synced for; a mismatch means "start again at the first match"
     /// without the view having to mutate state while rendering.
     pub match_stamp: u64,
+    // Repeated navigation to a lone hit must also reveal it after manual scrolling.
+    seek_generation: u64,
     /// Basic JSONPath filter (empty = inactive), applied in JSON previews.
     pub jsonpath: String,
     /// Bounded-subset XPath filter (empty = inactive), applied in XML
@@ -48,10 +51,51 @@ pub struct Options {
     /// always shows its row so a hidden query never changes the body.
     pub filter: bool,
     explorer: Option<explorer::Explorer>,
+    open_event: Option<usize>,
+    pub(crate) stream_offset: std::rc::Rc<std::cell::Cell<f32>>,
+    cache: PreviewCache,
 }
 
 pub fn result(s: &crate::State, overlays: &mut Vec<El>, available: f32, missing: &[String]) -> El {
     let t = s.tab();
+    if t.response.is_none()
+        && let Some(Media::Events(events)) = &t.media
+    {
+        let mut bar = line(8.).h(32.).px(12.).fill(rgb(FIELD));
+        if t.running.is_some() {
+            bar = bar.children([
+                dot(GREEN),
+                bold("Streaming events", 13., GREEN),
+                spacer(),
+                button("Cancel", None)
+                    .role("button")
+                    .label("Cancel stream")
+                    .focusable(true)
+                    .press_on_return()
+                    .on_press(|s: &mut State| s.send()),
+            ]);
+        } else {
+            bar = bar.children([
+                label(&t.error, 13., WARNING).min_w(0.).grow(1.).truncate(),
+                button("Clear", None)
+                    .role("button")
+                    .label("Clear events")
+                    .focusable(true)
+                    .press_on_return()
+                    .on_press(|s: &mut State| {
+                        let tab = s.tab_mut();
+                        tab.media = None;
+                        tab.error.clear();
+                        tab.viewer = Options::default();
+                    }),
+            ]);
+        }
+        return col()
+            .grow(1.)
+            .min_h(0.)
+            .child(bar.child(expand_toggle(t.pane == crate::state::Pane::Response)))
+            .child(events.view(&t.viewer, available < 670., t.running.is_some()));
+    }
     if t.running.is_some() {
         return pending(s);
     }
@@ -180,10 +224,50 @@ fn gutter_for(lines: usize) -> f32 {
 // potentially multi-megabyte body just to be ready to copy it).
 // ---------------------------------------------------------------------------
 
-/// What the Body pane is showing, resolved from the requested mode, the
-/// pretty/raw toggle and any JSONPath filter.
-enum PrepKind<'a> {
-    Text(Cow<'a, str>),
+// A tab replaces Options on send/clear. Its response stays immutable for the
+// lifetime of this cache. Keep one display and one search, including misses,
+// and borrow the transport's raw/pretty text instead of retaining another copy.
+#[derive(Default)]
+struct PreviewCache(RefCell<Option<CachedDisplay>>);
+
+impl Clone for PreviewCache {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+// Rendering must not change logical tab equality or expose a body via Debug.
+impl PartialEq for PreviewCache {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for PreviewCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PreviewCache")
+    }
+}
+
+struct CachedDisplay {
+    mode: Mode,
+    raw: bool,
+    path: String,
+    prepared: Arc<Prepared>,
+    search: Option<Arc<Search>>,
+}
+
+struct Search {
+    query: String,
+    stamp: u64,
+    case_sensitive: bool,
+    hits: Vec<preview::Hit>,
+    truncated: bool,
+}
+
+enum PrepKind {
+    Source,
+    Text(String),
     Hex,
     Base64,
     LossyText,
@@ -194,6 +278,7 @@ enum JOutcome {
     NoMatch,
     Invalid(String),
     NotJson,
+    TooLarge,
 }
 
 enum XOutcome {
@@ -201,10 +286,11 @@ enum XOutcome {
     NoMatch,
     InvalidPath(String),
     InvalidXml(String),
+    TooLarge,
 }
 
-struct Prepared<'a> {
-    kind: PrepKind<'a>,
+struct Prepared {
+    kind: PrepKind,
     effective: EffectiveKind,
     /// Why the effective kind differs from what was asked for, if it does.
     note: Option<String>,
@@ -212,10 +298,40 @@ struct Prepared<'a> {
     xpath: Option<XOutcome>,
 }
 
-fn prepare_body<'a>(r: &'a transport::Response, t: &crate::state::Tab) -> Prepared<'a> {
+fn prepare_body(r: &transport::Response, t: &crate::state::Tab) -> Arc<Prepared> {
+    let effective = preview::resolve_mode(t.viewer.mode, r.binary, json_hint(r), is_xml_content(r));
+    let path = match effective {
+        EffectiveKind::Xml => t.viewer.xpath.trim(),
+        EffectiveKind::Json => t.viewer.jsonpath.trim(),
+        _ => "",
+    };
+    let mut cache = t.viewer.cache.0.borrow_mut();
+    if let Some(entry) = cache.as_ref()
+        && entry.mode == t.viewer.mode
+        && entry.raw == t.raw
+        && entry.path == path
+        && entry.prepared.effective == effective
+    {
+        return entry.prepared.clone();
+    }
+    let prepared = Arc::new(build_display(r, t, effective));
+    *cache = Some(CachedDisplay {
+        mode: t.viewer.mode,
+        raw: t.raw,
+        path: path.to_owned(),
+        prepared: prepared.clone(),
+        search: None,
+    });
+    prepared
+}
+
+fn build_display(
+    r: &transport::Response,
+    t: &crate::state::Tab,
+    effective: EffectiveKind,
+) -> Prepared {
     let requested = t.viewer.mode;
-    let xml_hint = is_xml_content(r);
-    let effective = preview::resolve_mode(requested, r.binary, json_hint(r), xml_hint);
+
     let mut note = None;
     let mut jsonpath = None;
     let mut xpath = None;
@@ -235,52 +351,52 @@ fn prepare_body<'a>(r: &'a transport::Response, t: &crate::state::Tab) -> Prepar
             if requested == Mode::Json {
                 note = Some("Not JSON — showing raw text".to_owned());
             }
-            PrepKind::Text(Cow::Borrowed(&r.raw))
+            PrepKind::Source
         }
         EffectiveKind::Xml => {
             let path = t.viewer.xpath.trim();
             if path.is_empty() {
                 match preview::format_xml_document(&r.raw) {
-                    Ok(formatted) => PrepKind::Text(Cow::Owned(formatted)),
+                    Ok(formatted) => PrepKind::Text(formatted),
                     Err(msg) => {
-                        if requested == Mode::Xml || xml_hint {
-                            note = Some(if r.raw.len() > preview::MAX_XML_BYTES {
-                                "XML too large to parse \u{2014} showing raw text".to_owned()
-                            } else {
-                                "Not XML \u{2014} showing raw text".to_owned()
-                            });
-                        }
+                        note = Some(if r.raw.len() > preview::MAX_XML_BYTES {
+                            "XML too large to parse — showing raw text".to_owned()
+                        } else {
+                            "Not XML — showing raw text".to_owned()
+                        });
                         xpath = Some(XOutcome::InvalidXml(msg));
-                        PrepKind::Text(Cow::Borrowed(&r.raw))
+                        PrepKind::Source
                     }
                 }
             } else {
                 match preview::eval_xpath(&r.raw, path) {
                     Err(XPathError::InvalidPath(msg)) => {
                         xpath = Some(XOutcome::InvalidPath(msg));
-                        PrepKind::Text(Cow::Borrowed(&r.raw))
+                        PrepKind::Source
                     }
                     Err(XPathError::InvalidXml(msg)) => {
-                        if requested == Mode::Xml || xml_hint {
-                            note = Some(if r.raw.len() > preview::MAX_XML_BYTES {
-                                "XML too large to parse \u{2014} showing raw text".to_owned()
-                            } else {
-                                "Not XML \u{2014} showing raw text".to_owned()
-                            });
-                        }
+                        note = Some(if r.raw.len() > preview::MAX_XML_BYTES {
+                            "XML too large to parse — showing raw text".to_owned()
+                        } else {
+                            "Not XML — showing raw text".to_owned()
+                        });
                         xpath = Some(XOutcome::InvalidXml(msg));
-                        PrepKind::Text(Cow::Borrowed(&r.raw))
+                        PrepKind::Source
                     }
                     Ok(matches) if matches.values.is_empty() => {
-                        xpath = Some(XOutcome::NoMatch);
-                        PrepKind::Text(Cow::Borrowed(&r.raw))
+                        xpath = Some(if matches.truncated {
+                            XOutcome::TooLarge
+                        } else {
+                            XOutcome::NoMatch
+                        });
+                        PrepKind::Text(String::new())
                     }
                     Ok(matches) => {
                         xpath = Some(XOutcome::Matches {
                             count: matches.values.len(),
                             truncated: matches.truncated,
                         });
-                        PrepKind::Text(Cow::Owned(preview::format_xpath_matches(&matches.values)))
+                        PrepKind::Text(preview::format_xpath_matches(&matches.values))
                     }
                 }
             }
@@ -288,31 +404,35 @@ fn prepare_body<'a>(r: &'a transport::Response, t: &crate::state::Tab) -> Prepar
         EffectiveKind::Json => {
             let path = t.viewer.jsonpath.trim();
             if path.is_empty() {
-                PrepKind::Text(Cow::Borrowed(body_source(r, t.raw)))
+                PrepKind::Source
             } else {
                 match serde_json::from_str::<serde_json::Value>(&r.raw) {
                     Err(_) => {
                         jsonpath = Some(JOutcome::NotJson);
-                        PrepKind::Text(Cow::Borrowed(body_source(r, t.raw)))
+                        PrepKind::Source
                     }
                     Ok(value) => match preview::eval_jsonpath_value(&value, path) {
                         Err(e) => {
                             jsonpath = Some(JOutcome::Invalid(e));
-                            PrepKind::Text(Cow::Borrowed(body_source(r, t.raw)))
+                            PrepKind::Source
                         }
                         Ok(matches) if matches.values.is_empty() => {
                             jsonpath = Some(JOutcome::NoMatch);
-                            PrepKind::Text(Cow::Borrowed(body_source(r, t.raw)))
+                            PrepKind::Text(String::new())
                         }
-                        Ok(matches) => {
-                            jsonpath = Some(JOutcome::Matches {
-                                count: matches.values.len(),
-                                truncated: matches.truncated,
-                            });
-                            PrepKind::Text(Cow::Owned(preview::format_jsonpath_matches(
-                                &matches.values,
-                            )))
-                        }
+                        Ok(matches) => match preview::format_jsonpath_matches(&matches.values) {
+                            Some(text) => {
+                                jsonpath = Some(JOutcome::Matches {
+                                    count: matches.values.len(),
+                                    truncated: matches.truncated,
+                                });
+                                PrepKind::Text(text)
+                            }
+                            None => {
+                                jsonpath = Some(JOutcome::TooLarge);
+                                PrepKind::Text(String::new())
+                            }
+                        },
                     },
                 }
             }
@@ -327,21 +447,59 @@ fn prepare_body<'a>(r: &'a transport::Response, t: &crate::state::Tab) -> Prepar
     }
 }
 
-/// Page starts (one per match) of `query` in the prepared body.
-fn match_page_starts(
-    prep: &Prepared,
-    r: &transport::Response,
-    query: &str,
-    case_sensitive: bool,
-) -> (Vec<usize>, bool) {
-    match &prep.kind {
-        PrepKind::Text(display) => preview::find_text_page_starts(display, query, case_sensitive),
+impl Prepared {
+    fn copy_available(&self, t: &crate::state::Tab) -> bool {
+        match self.effective {
+            EffectiveKind::Json if !t.viewer.jsonpath.trim().is_empty() => {
+                matches!(self.jsonpath, Some(JOutcome::Matches { .. }))
+            }
+            EffectiveKind::Xml if !t.viewer.xpath.trim().is_empty() => {
+                matches!(self.xpath, Some(XOutcome::Matches { .. }))
+            }
+            _ => true,
+        }
+    }
+
+    fn text<'a>(&'a self, r: &'a transport::Response, raw: bool) -> &'a str {
+        match &self.kind {
+            PrepKind::Source => body_source(r, raw || self.effective != EffectiveKind::Json),
+            PrepKind::Text(text) => text,
+            _ => unreachable!("generated previews use source bytes"),
+        }
+    }
+}
+
+fn search_body(t: &crate::state::Tab, r: &transport::Response) -> Arc<Search> {
+    let prep = prepare_body(r, t);
+    let mut cache = t.viewer.cache.0.borrow_mut();
+    let entry = cache.as_mut().unwrap();
+    let query = &t.search;
+    let case_sensitive = t.viewer.case_sensitive;
+    if let Some(search) = &entry.search
+        && search.query == *query
+        && search.case_sensitive == case_sensitive
+    {
+        return search.clone();
+    }
+    let (hits, truncated) = match prep.kind {
+        PrepKind::Source | PrepKind::Text(_) => {
+            preview::find_text_page_starts(prep.text(r, t.raw), query, case_sensitive)
+        }
         PrepKind::Hex => preview::find_hex_page_starts(r.body_bytes(), query, case_sensitive),
         PrepKind::Base64 => preview::find_base64_page_starts(r.body_bytes(), query, case_sensitive),
         PrepKind::LossyText => {
             preview::find_lossy_page_starts(r.body_bytes(), query, case_sensitive)
         }
-    }
+    };
+    let search = Arc::new(Search {
+        query: query.clone(),
+        stamp: stamp_for(t, r),
+        case_sensitive,
+        hits,
+        truncated,
+    });
+    entry.search = Some(search.clone());
+    search
 }
 
 /// The full text `Copy response` puts on the clipboard for the current
@@ -351,10 +509,14 @@ fn full_copy_text(t: &crate::state::Tab, r: &transport::Response) -> Option<Stri
     if r.body_bytes().is_empty() {
         return None;
     }
-    match prepare_body(r, t).kind {
-        PrepKind::Text(display) => {
-            let text = display.into_owned();
-            (!text.is_empty()).then_some(text)
+    let prep = prepare_body(r, t);
+    if !prep.copy_available(t) {
+        return None;
+    }
+    match prep.kind {
+        PrepKind::Source | PrepKind::Text(_) => {
+            let text = prep.text(r, t.raw);
+            (!text.is_empty()).then(|| text.to_owned())
         }
         PrepKind::Hex => Some(preview::hex_all(r.body_bytes())),
         PrepKind::Base64 => Some(preview::base64_all(r.body_bytes())),
@@ -374,7 +536,11 @@ fn stamp_for(t: &crate::state::Tab, r: &transport::Response) -> u64 {
         }
     };
     mix(t.search.as_bytes());
-    mix(&[u8::from(t.viewer.case_sensitive), t.viewer.mode as u8]);
+    mix(&[
+        u8::from(t.viewer.case_sensitive),
+        t.viewer.mode as u8,
+        u8::from(t.raw),
+    ]);
     mix(t.viewer.jsonpath.as_bytes());
     mix(t.viewer.xpath.as_bytes());
     mix(&r.status.to_le_bytes());
@@ -400,45 +566,65 @@ fn effective_match_index(stored: usize, stamp_ok: bool, total: usize) -> usize {
     }
 }
 
+impl Search {
+    fn current(&self, t: &crate::state::Tab) -> Option<usize> {
+        let stored = effective_match_index(
+            t.viewer.match_index,
+            t.viewer.match_stamp == self.stamp,
+            self.hits.len(),
+        );
+        if self.hits.get(stored).is_some_and(|hit| hit.page == t.page) {
+            return Some(stored);
+        }
+        let first = self.hits.partition_point(|hit| hit.page < t.page);
+        (self.hits.get(first).is_some_and(|hit| hit.page == t.page)).then_some(first)
+    }
+}
+
 enum Seek {
     First,
     Step(i32),
 }
 
 /// Move the body page to the first (or next/previous, wrapping) match.
-/// Recomputes the match list from the live tab so button closures never
+/// Read the match list from the live tab so button closures never
 /// capture a stale, potentially large match list.
 fn seek_match(s: &mut State, seek: Seek) {
-    let (page_starts, stamp, current) = {
-        let t = s.tab();
-        let Some(r) = &t.response else { return };
-        if t.headers || !t.find || t.search.is_empty() {
-            return;
-        }
-        let prep = prepare_body(r, t);
-        let (starts, _) = match_page_starts(&prep, r, &t.search, t.viewer.case_sensitive);
-        let stamp = stamp_for(t, r);
-        let current = effective_match_index(
-            t.viewer.match_index,
-            t.viewer.match_stamp == stamp,
-            starts.len(),
-        );
-        (starts, stamp, current)
-    };
-    if page_starts.is_empty() {
+    let t = s.tab();
+    let Some(r) = &t.response else { return };
+    if t.headers || !t.find || t.search.is_empty() {
+        return;
+    }
+    let search = search_body(t, r);
+    let hits = &search.hits;
+    if hits.is_empty() {
+        s.tab_mut().page = 0;
         return;
     }
     let index = match seek {
         Seek::First => 0,
         Seek::Step(step) => {
-            let len = page_starts.len() as i64;
-            (current as i64 + i64::from(step)).rem_euclid(len) as usize
+            let len = hits.len();
+            match search.current(t) {
+                Some(current) => (current as i64 + i64::from(step)).rem_euclid(len as i64) as usize,
+                None => {
+                    // Manually paged to a page with no match. Resume in the
+                    // requested direction from that page, wrapping as usual.
+                    let next = hits.partition_point(|hit| hit.page < t.page);
+                    if step < 0 {
+                        (next + len - 1) % len
+                    } else {
+                        next % len
+                    }
+                }
+            }
         }
     };
     let t = s.tab_mut();
     t.viewer.match_index = index;
-    t.viewer.match_stamp = stamp;
-    t.page = page_starts[index];
+    t.viewer.match_stamp = search.stamp;
+    t.viewer.seek_generation = t.viewer.seek_generation.wrapping_add(1);
+    t.page = hits[index].page;
 }
 
 /// Forget any synced match position (the next sync starts at match one).
@@ -457,43 +643,30 @@ fn search_toggle(active: bool, compact: bool) -> El {
         .role("button")
         .focusable(true)
         .label(what)
-        .help("Find in response  Ctrl+F")
-        .on_press(|s: &mut State| {
+        .help(key_hint!("Find in response  ", "F"))
+        .on_press(|s: &mut State, tx: &mut rune::Tx| {
             let t = s.tab_mut();
             t.find = !t.find;
-            if !t.find {
+            if t.find {
+                tx.focus("viewer-find", true);
+            } else {
                 t.search.clear();
                 reset_match(t);
             }
         })
 }
 
-fn copy_body(s: &State, compact: bool) -> El {
-    let t = s.tab();
-    let help = match &t.response {
-        Some(r)
-            if !t.viewer.xpath.trim().is_empty()
-                && preview::resolve_mode(
-                    t.viewer.mode,
-                    r.binary,
-                    json_hint(r),
-                    is_xml_content(r),
-                ) == EffectiveKind::Xml =>
-        {
-            "Copy filtered XML"
-        }
-        Some(r) if !t.viewer.jsonpath.trim().is_empty() => "Copy filtered JSON",
-        Some(r) => {
-            match preview::resolve_mode(t.viewer.mode, r.binary, json_hint(r), is_xml_content(r)) {
-                EffectiveKind::Hex => "Copy hex dump",
-                EffectiveKind::Base64 => "Copy Base64",
-                EffectiveKind::Xml => "Copy XML",
-                _ => "Copy response",
-            }
-        }
-        None => "Copy response",
+fn copy_body(t: &crate::state::Tab, prep: &Prepared, compact: bool) -> El {
+    let help = match prep.effective {
+        EffectiveKind::Xml if !t.viewer.xpath.trim().is_empty() => "Copy filtered XML",
+        EffectiveKind::Json if !t.viewer.jsonpath.trim().is_empty() => "Copy filtered JSON",
+        EffectiveKind::Hex => "Copy hex dump",
+        EffectiveKind::Base64 => "Copy Base64",
+        EffectiveKind::Xml => "Copy XML",
+        _ => "Copy response",
     };
     tool("copy", "Copy", false, compact)
+        .disabled(!prep.copy_available(t))
         .role("button")
         .focusable(true)
         .label(help)
@@ -618,7 +791,7 @@ fn find_bar(s: &State, ctx: FindCtx) -> El {
                 } else {
                     format!(
                         "{}/{}{}",
-                        current.unwrap_or(1),
+                        current.map_or_else(|| "–".to_owned(), |n| n.to_string()),
                         total,
                         if *truncated { "+" } else { "" }
                     )
@@ -630,12 +803,13 @@ fn find_bar(s: &State, ctx: FindCtx) -> El {
                 n => format!("{n} matches"),
             },
         };
-        field_row = field_row.child(caption(&count, 12., 500., MUT));
+        field_row = field_row.child(caption(&count, 12., 500., MUT).key("viewer-find-count"));
     }
     field_row = field_row.child(case_toggle(t.viewer.case_sensitive, is_body));
-    if is_body && !t.search.is_empty() {
+    if matches!(ctx, FindCtx::Body { total: 1.., .. }) {
         let nav = |title: &'static str, step: i32| {
             button(title, None)
+                .key(format!("viewer-find-{step}"))
                 .role("button")
                 .focusable(true)
                 .press_on_return()
@@ -716,7 +890,7 @@ fn format_toggle(t: &crate::state::Tab, can_browse: bool) -> El {
     segmented(items)
 }
 
-const MODES: [Mode; 6] = [
+pub(crate) const MODES: [Mode; 6] = [
     Mode::Auto,
     Mode::Json,
     Mode::Xml,
@@ -738,6 +912,7 @@ fn mode_picker(s: &State, effective: EffectiveKind, overlays: &mut Vec<El>) -> E
                 s.tab()
                     .media
                     .as_ref()
+                    .filter(|_| !s.tab().find)
                     .and_then(Media::title)
                     .unwrap_or_else(|| effective.label())
             ),
@@ -771,7 +946,6 @@ fn mode_picker(s: &State, effective: EffectiveKind, overlays: &mut Vec<El>) -> E
             seek_match(s, Seek::First);
         })
         .build(crate::ui::neutral_kit(), overlays)
-        .key("viewer-mode")
 }
 
 fn tool(glyph: &str, title: &str, active: bool, compact: bool) -> El {
@@ -865,7 +1039,7 @@ fn inspector_toggle(open: bool, compact: bool) -> El {
         .role("button")
         .focusable(true)
         .label("Toggle inspector")
-        .help("Show or hide response timings  Ctrl+Shift+I")
+        .help(key_hint!("Show or hide response timings  ", "Shift+I"))
         .child(icon("clock", 16., if open { PRIMARY } else { MUT }))
         .children((!compact).then(|| bold("Timings", 12., if open { PRIMARY } else { SOFT })))
         .press_on_return()
@@ -938,14 +1112,22 @@ fn heading(s: &State, r: &transport::Response, overlays: &mut Vec<El>, available
         .border_sides([0., 0., 1., 0.], rgb(EDGE))
         .children([
             tab("Body", !t.headers, None)
+                .key("response-body-tab")
                 .role("button")
                 .focusable(true)
-                .on_press(|s: &mut State| s.tab_mut().headers = false),
+                .on_press(|s: &mut State| {
+                    let t = s.tab_mut();
+                    t.headers = false;
+                    if t.viewer.match_stamp == 0 {
+                        seek_match(s, Seek::First);
+                    }
+                }),
             tab(
                 "Headers",
                 t.headers,
                 Some(badge(&r.headers.len().to_string())),
             )
+            .key("response-headers-tab")
             .role("button")
             .focusable(true)
             .on_press(|s: &mut State| s.tab_mut().headers = true),
@@ -1015,9 +1197,8 @@ fn centered_message(glyph: Option<El>, title: &str, detail: &str) -> El {
 
 fn truncated_bar(r: &transport::Response) -> El {
     let msg = format!(
-        "Truncated at the {} preview limit — {} captured.",
-        fmt_bytes(transport::MAX_PREVIEW_BYTES),
-        fmt_bytes(r.bytes)
+        "Truncated at the preview limit — {} captured.",
+        fmt_bytes(r.body_bytes().len())
     );
     line(8.)
         .px(14.)
@@ -1035,10 +1216,22 @@ fn page_note(start: usize, end: usize, total: usize, unit: &str) -> El {
         spacer(),
     ]);
     if start > 0 {
-        bar = bar.child(button("First", None).on_press(|s: &mut State| s.tab_mut().page = 0));
+        bar = bar.child(
+            button("First", None)
+                .key("viewer-first-page")
+                .role("button")
+                .label("First page")
+                .on_press(|s: &mut State| s.tab_mut().page = 0),
+        );
     }
     if end < total {
-        bar = bar.child(button("Next", None).on_press(move |s: &mut State| s.tab_mut().page = end));
+        bar = bar.child(
+            button("Next", None)
+                .key("viewer-next-page")
+                .role("button")
+                .label("Next page")
+                .on_press(move |s: &mut State| s.tab_mut().page = end),
+        );
     }
     bar
 }
@@ -1155,6 +1348,14 @@ fn xpath_field(s: &State, status: Option<String>) -> El {
     field
 }
 
+fn filter_count(count: usize, truncated: bool) -> String {
+    match (count, truncated) {
+        (_, true) => format!("{count}+ matches"),
+        (1, false) => "1 match".to_owned(),
+        _ => format!("{count} matches"),
+    }
+}
+
 fn body_tools(
     s: &State,
     r: &transport::Response,
@@ -1180,7 +1381,7 @@ fn body_tools(
             && !r.truncated
             && r.raw.len() <= 1024 * 1024
             && r.raw.trim_start().starts_with(['{', '[']);
-        bar = bar.child(format_toggle(t, can_browse));
+        bar = bar.child(format_toggle(t, can_browse).key("viewer-format-toggle"));
     }
     bar = bar.child(mode_picker(s, prep.effective, overlays));
     // A fallback (binary shown as hex, for one) explains itself inline.
@@ -1203,33 +1404,23 @@ fn body_tools(
         actions = actions.child(filter_toggle(filter_open, xml, compact));
     }
     let mut tools = col().key("body-tools").child(
-        bar.child(actions.children([search_toggle(t.find, compact), copy_body(s, compact)])),
+        bar.child(actions.children([search_toggle(t.find, compact), copy_body(t, prep, compact)])),
     );
     if json && filter_open {
         let status = prep.jsonpath.as_ref().map(|outcome| match outcome {
-            JOutcome::Matches { count, truncated } => {
-                if *count == 1 {
-                    "1 match".to_owned()
-                } else {
-                    format!("{count} matches{}", if *truncated { "+" } else { "" })
-                }
-            }
+            JOutcome::Matches { count, truncated } => filter_count(*count, *truncated),
             JOutcome::NoMatch => "No matches".to_owned(),
-            JOutcome::Invalid(_) => "Invalid path".to_owned(),
+            JOutcome::Invalid(_) => "Filter error".to_owned(),
+            JOutcome::TooLarge => "Result too large".to_owned(),
             JOutcome::NotJson => "Not JSON".to_owned(),
         });
         tools = tools.child(line(8.).px(px).pb(6.).child(jsonpath_field(s, status)));
     }
     if xml && filter_open {
         let status = prep.xpath.as_ref().map(|outcome| match outcome {
-            XOutcome::Matches { count, truncated } => {
-                if *count == 1 {
-                    "1 match".to_owned()
-                } else {
-                    format!("{count} matches{}", if *truncated { "+" } else { "" })
-                }
-            }
+            XOutcome::Matches { count, truncated } => filter_count(*count, *truncated),
             XOutcome::NoMatch => "No matches".to_owned(),
+            XOutcome::TooLarge => "Result too large".to_owned(),
             XOutcome::InvalidPath(_) => "Invalid path".to_owned(),
             XOutcome::InvalidXml(_) => "Invalid XML".to_owned(),
         });
@@ -1273,28 +1464,15 @@ fn body_view(s: &State, r: &transport::Response, available: f32, overlays: &mut 
     }
 
     let prep = prepare_body(r, t);
-    let (page_starts, matches_truncated) = if query_active {
-        match_page_starts(&prep, r, &t.search, t.viewer.case_sensitive)
-    } else {
-        (Vec::new(), false)
-    };
-    let total_matches = page_starts.len();
-    let current = if query_active && total_matches > 0 {
-        Some(
-            effective_match_index(
-                t.viewer.match_index,
-                t.viewer.match_stamp == stamp_for(t, r),
-                total_matches,
-            ) + 1,
-        )
-    } else {
-        None
-    };
+    let search = query_active.then(|| search_body(t, r));
+    let total_matches = search.as_ref().map_or(0, |search| search.hits.len());
+    let current = search.as_ref().and_then(|search| search.current(t));
+    let matches_truncated = search.as_ref().is_some_and(|search| search.truncated);
     if t.find {
         view = view.child(find_bar(
             s,
             FindCtx::Body {
-                current,
+                current: current.map(|i| i + 1),
                 total: total_matches,
                 truncated: matches_truncated,
             },
@@ -1305,7 +1483,7 @@ fn body_view(s: &State, r: &transport::Response, available: f32, overlays: &mut 
         && t.viewer.mode == Mode::Auto
         && let Some(media) = &t.media
     {
-        view = view.child(media.view());
+        view = view.child(media.view(&t.viewer, compact));
         if media.title().is_some() {
             return view;
         }
@@ -1340,6 +1518,13 @@ fn body_view(s: &State, r: &transport::Response, available: f32, overlays: &mut 
                 ]),
             );
         }
+        Some(JOutcome::TooLarge) => {
+            return view.child(centered_message(
+                Some(icon("warn", 24., WARNING)),
+                "JSONPath result exceeds 10 MiB",
+                "Use a more specific path to reduce the result.",
+            ));
+        }
         Some(JOutcome::NoMatch) => {
             let detail = format!(
                 "No values match {} in this response.",
@@ -1360,6 +1545,13 @@ fn body_view(s: &State, r: &transport::Response, available: f32, overlays: &mut 
                 label(msg, 12., WARNING).truncate(),
             ]));
         }
+        Some(XOutcome::TooLarge) => {
+            return view.child(centered_message(
+                Some(icon("warn", 24., WARNING)),
+                "XPath result exceeds 4 MiB",
+                "Use a more specific path to reduce the result.",
+            ));
+        }
         Some(XOutcome::NoMatch) => {
             let detail = format!(
                 "No values match {} in this response.",
@@ -1375,63 +1567,97 @@ fn body_view(s: &State, r: &transport::Response, available: f32, overlays: &mut 
     }
 
     let bytes = r.body_bytes();
-    let (page_text, start, end, total, unit): (Cow<str>, usize, usize, usize, &str) = match &prep
-        .kind
-    {
-        PrepKind::Text(display) => {
-            let start = if t.page < display.len() && display.is_char_boundary(t.page) {
-                t.page
-            } else {
-                0
-            };
-            let chunk_end = display.floor_char_boundary((start + PAGE_BYTES).min(display.len()));
-            let page = first_lines(&display[start..chunk_end], PAGE_LINES);
-            (
-                Cow::Borrowed(page),
-                start,
-                start + page.len(),
-                display.len(),
-                "Bytes",
-            )
-        }
-        PrepKind::Hex => {
-            let start = align_down(t.page.min(bytes.len() - 1), HEX_BYTES_PER_LINE);
-            let end = (start + HEX_PAGE_BYTES).min(bytes.len());
-            (
-                Cow::Owned(preview::hex_range(bytes, start, PAGE_LINES)),
-                start,
-                end,
-                bytes.len(),
-                "Bytes",
-            )
-        }
-        PrepKind::Base64 => {
-            let start = align_down(t.page.min(bytes.len() - 1), B64_BYTES_PER_LINE);
-            let end = (start + B64_PAGE_BYTES).min(bytes.len());
-            (
-                Cow::Owned(preview::base64_range(bytes, start, PAGE_LINES)),
-                start,
-                end,
-                bytes.len(),
-                "Source bytes",
-            )
-        }
-        PrepKind::LossyText => {
-            let start = t.page.min(bytes.len());
-            let (page, end) = preview::lossy_range(bytes, start, PAGE_BYTES);
-            (Cow::Owned(page), start, end, bytes.len(), "Bytes")
-        }
-    };
-    view = view.child(
-        col()
-            .key(format!("response-body-{start}"))
-            .fill(rgb(WELL))
-            .pt(7.)
-            .grow(1.)
-            .min_h(0.)
-            .scroll_xy()
-            .child(code(&page_text, gutter_for(page_text.lines().count()))),
-    );
+    let (page_text, start, end, total, unit): (Cow<str>, usize, usize, usize, &str) =
+        match &prep.kind {
+            PrepKind::Source | PrepKind::Text(_) => {
+                let display = prep.text(r, t.raw);
+                let start = if t.page < display.len() && display.is_char_boundary(t.page) {
+                    t.page
+                } else {
+                    0
+                };
+                let page = preview::text_page(display, start);
+                (
+                    Cow::Borrowed(page),
+                    start,
+                    start + page.len(),
+                    display.len(),
+                    "Bytes",
+                )
+            }
+            PrepKind::Hex => {
+                let start = align_down(t.page.min(bytes.len() - 1), HEX_BYTES_PER_LINE);
+                let end = (start + HEX_PAGE_BYTES).min(bytes.len());
+                (
+                    Cow::Owned(preview::hex_range(bytes, start, PAGE_LINES)),
+                    start,
+                    end,
+                    bytes.len(),
+                    "Bytes",
+                )
+            }
+            PrepKind::Base64 => {
+                let start = align_down(t.page.min(bytes.len() - 1), B64_BYTES_PER_LINE);
+                let end = (start + B64_PAGE_BYTES).min(bytes.len());
+                (
+                    Cow::Owned(preview::base64_range(bytes, start, PAGE_LINES)),
+                    start,
+                    end,
+                    bytes.len(),
+                    "Source bytes",
+                )
+            }
+            PrepKind::LossyText => {
+                let start = t.page.min(bytes.len());
+                let (page, end) = preview::lossy_range(bytes, start, PAGE_BYTES);
+                (Cow::Owned(page), start, end, bytes.len(), "Bytes")
+            }
+        };
+    let body = col()
+        .key(format!("response-body-{start}"))
+        .fill(rgb(WELL))
+        .pt(7.)
+        .grow(1.)
+        .min_h(0.);
+    let prefs = &s.ws.preferences;
+    let text = crate::settings::editor_style(prefs);
+    let mut payload = rune::text(page_text.as_ref())
+        .font(text)
+        .color(rgb(SOFT))
+        .color_spans_shared(syntax(&page_text).into())
+        .selectable(true);
+    if let (Some(search), Some(index)) = (search, current) {
+        let offset = search.hits[index].offset;
+        let end = (offset + search.query.len()).min(page_text.len());
+        // Mount once per seek. Rune measures the actual glyphs after wrapping
+        // and reveals both axes without taking focus from the Find field.
+        payload = payload.text_highlight(
+            rune::TextHighlight::new(offset..end, rgb(GOLD).alpha(0.32)).key("active-match"),
+        );
+        // Keep the selectable text mounted so outgoing highlights cannot
+        // participate in the next reveal.
+        view = view.child(
+            el().size(0., 0.)
+                .key(format!(
+                    "response-seek-{}-{index}-{}",
+                    search.stamp, t.viewer.seek_generation
+                ))
+                .on_mount(move |_: &mut State, tx| {
+                    tx.scroll_center_in_instant(format!("response-body-{start}"), "active-match");
+                }),
+        );
+    }
+    view = view.child(if prefs.wrap {
+        body.scroll(Default::default())
+            .px(12.)
+            .child(payload.w_full().wrap_anywhere())
+    } else {
+        body.scroll_xy().child(numbered(
+            &page_text,
+            gutter_for(page_text.lines().count()),
+            payload.nowrap(),
+        ))
+    });
     if start > 0 || end < total {
         view = view.child(page_note(start, end, total, unit));
     }
@@ -1744,7 +1970,7 @@ fn failed(s: &State) -> El {
     }
     center = center.child(
         button("Send again", Some("arrow"))
-            .help("Retry with the current draft  Ctrl+Enter")
+            .help(key_hint!("Retry with the current draft  ", "Enter"))
             .role("button")
             .focusable(true)
             .press_on_return()
@@ -1809,13 +2035,13 @@ fn empty(s: &State, missing: &[String]) -> El {
                 .child(shortcut(
                     "enter",
                     "Enter a URL",
-                    Some("Ctrl+L"),
+                    Some(key_hint!("L")),
                     State::focus_url,
                 ))
                 .child(shortcut(
                     "import",
                     "Import requests",
-                    Some("Ctrl+I"),
+                    Some(key_hint!("I")),
                     State::import,
                 ))
                 .child(
@@ -1829,7 +2055,7 @@ fn empty(s: &State, missing: &[String]) -> El {
             .child(bold("No response yet", 15., INK))
             .child(line(7.).children([
                 label("Send the request with", 13., MUT),
-                keycap("Ctrl+Enter"),
+                keycap(key_hint!("Enter")),
             ]))
     };
     col()
@@ -1872,6 +2098,446 @@ mod tests {
         let mut t = crate::state::Tab::default();
         std::mem::swap(&mut t.viewer, &mut options);
         t
+    }
+
+    fn runtime(r: transport::Response) -> rune::Runtime<State> {
+        let mut state = State::default();
+        state.new_tab();
+        state.tab_mut().response = Some(r);
+        let mut rt =
+            rune::Runtime::new(state, crate::view, (1200., 900.), rune::Env::new(true, 1.));
+        for &font in rune_theme_opencode::FONTS {
+            rt.add_font(font);
+        }
+        let (sans, mono) = rune_theme_opencode::FAMILIES;
+        rt.set_font_families(sans, mono);
+        rt.set_system_reduced_motion(true);
+        rt.frame(1. / 60.);
+        rt
+    }
+
+    fn assert_text(rt: &mut rune::Runtime<State>, text: &str) {
+        rt.frame(1. / 60.);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some(text)),
+            "missing {text:?}"
+        );
+    }
+
+    fn assert_match_visible(rt: &rune::Runtime<State>) {
+        let elements = rt.elements();
+        let viewport = format!("response-body-{}", rt.state.tab().page);
+        let rect = |key: &str| {
+            elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap()
+                .rect
+        };
+        let [x, y, width, height] = rect(&viewport);
+        let [left, top, w, h] = rect("active-match");
+        assert!(
+            left >= x - 1.
+                && top >= y - 1.
+                && left + w <= x + width + 1.
+                && top + h <= y + height + 1.,
+            "match {:?} outside viewport {:?}",
+            rect("active-match"),
+            rect(&viewport)
+        );
+    }
+
+    #[test]
+    fn find_reveals_distant_matches_on_the_same_page() {
+        let mut rt = runtime(response(
+            &format!("Needle\n{}needle", "row\n".repeat(390)),
+            None,
+        ));
+        rt.click_by_role("button", "Find in response");
+        rt.paste("needle");
+        assert_text(&mut rt, "1/2");
+        for (button, count, bottom) in [
+            ("Next match", "2/2", true),
+            ("Previous match", "1/2", false),
+            ("Match case", "1/1", true),
+            ("Match case", "1/2", false),
+        ] {
+            rt.click_by_role("button", button);
+            assert_text(&mut rt, count);
+            assert_match_visible(&rt);
+            let key = "response-body-0";
+            let y = rt.scroll_offset_f64(key).unwrap().1;
+            let max = rt.scroll_max_f64(key).unwrap().1;
+            assert!(max > 0.);
+            assert!(
+                (y - if bottom { max } else { 0. }).abs() < 1.,
+                "{button}: {y} / {max}"
+            );
+        }
+    }
+
+    #[test]
+    fn initial_find_reveals_long_lines_with_and_without_wrapping() {
+        for wrap in [false, true] {
+            let mut rt = runtime(response(&format!("{}needle", "é".repeat(6500)), None));
+            rt.update(|s, _| s.ws.preferences.wrap = wrap);
+            rt.frame(1. / 60.);
+            rt.click_by_role("button", "Find in response");
+            rt.paste("needle");
+            assert_text(&mut rt, "1/1");
+            let key = "response-body-0";
+            assert_match_visible(&rt);
+            rt.update(|_, tx| tx.scroll_to_instant(key, 0., 0.));
+            rt.frame(1. / 60.);
+            assert_eq!(rt.scroll_offset_f64(key), Some((0., 0.)));
+            rt.click_by_role("button", "Next match");
+            assert_text(&mut rt, "1/1");
+            assert_match_visible(&rt);
+        }
+    }
+
+    #[test]
+    fn lossy_find_navigates_across_a_source_page_cut() {
+        let mut bytes = vec![0xff];
+        bytes.resize(PAGE_BYTES - 2, b'a');
+        bytes.extend_from_slice(b"needle and Needle");
+        let mut r = response("", None);
+        r.binary = true;
+        r.bytes = bytes.len();
+        r.binary_body = Some(bytes);
+        let mut rt = runtime(r);
+        rt.update(|s, _| s.tab_mut().viewer.mode = Mode::Text);
+        rt.frame(1. / 60.);
+        rt.click_by_role("button", "Find in response");
+        rt.paste("needle");
+        assert_text(&mut rt, "1/2");
+        assert_eq!(rt.state.tab().page, PAGE_BYTES - 2);
+        assert_text(&mut rt, "needle and Needle");
+        assert_match_visible(&rt);
+        rt.click_by_role("button", "Next match");
+        assert_text(&mut rt, "2/2");
+        assert_eq!(rt.state.tab().page, PAGE_BYTES);
+        rt.click_by_role("button", "Previous match");
+        assert_text(&mut rt, "1/2");
+        assert_eq!(rt.state.tab().page, PAGE_BYTES - 2);
+    }
+
+    #[test]
+    fn find_focus_paging_case_and_header_changes_follow_the_visible_body() {
+        let page = "x\n".repeat(PAGE_LINES);
+        let raw = format!("{page}Needle\n{}needle", "x\n".repeat(PAGE_LINES * 2 - 1));
+        let mut rt = runtime(response(&raw, None));
+        rt.click_by_role("button", "Find in response");
+        rt.paste("needle");
+        assert_text(&mut rt, "1/2");
+        assert_eq!(rt.state.tab().page, page.len());
+        rt.click_by_role("button", "Next page");
+        assert_text(&mut rt, "–/2");
+        rt.click_by_role("button", "Next match");
+        assert_text(&mut rt, "2/2");
+        assert_eq!(rt.state.tab().page, raw.len() - 6);
+        rt.click_by_role("button", "Next match");
+        assert_text(&mut rt, "1/2");
+        rt.click_by_role("button", "Previous match");
+        assert_text(&mut rt, "2/2");
+        rt.click_by_role("button", "Match case");
+        assert_text(&mut rt, "1/1");
+        assert_eq!(rt.state.tab().page, raw.len() - 6);
+        rt.click("response-headers-tab");
+        rt.click_by_role("button", "Match case");
+        rt.click("response-body-tab");
+        assert_text(&mut rt, "1/2");
+        assert_eq!(rt.state.tab().page, page.len());
+        rt.click_by_role("button", "First page");
+        assert_text(&mut rt, "–/2");
+        rt.click_by_role("button", "Previous match");
+        assert_text(&mut rt, "2/2");
+    }
+
+    #[test]
+    fn filter_misses_cannot_search_or_copy_the_underlying_response() {
+        for (r, path, copy, clear) in [
+            (
+                response(r#"{"name":"synthetic"}"#, None),
+                "$.missing",
+                "Copy filtered JSON",
+                "Clear JSONPath filter",
+            ),
+            (
+                xml_response("<root>synthetic</root>"),
+                "//missing",
+                "Copy filtered XML",
+                "Clear XPath filter",
+            ),
+        ] {
+            let mut rt = runtime(r);
+            rt.click_by_role("button", "Find in response");
+            rt.paste("synthetic");
+            assert_text(&mut rt, "1/1");
+            rt.click("viewer-filter");
+            rt.paste(path);
+            assert_text(&mut rt, "No matching values");
+            assert_text(&mut rt, "No matches");
+            assert!(rt.find_all_by_role("button", "Next match").is_empty());
+            rt.click_by_role("button", copy);
+            assert!(rt.take_copy_request().is_none());
+            let t = rt.state.tab();
+            assert!(full_copy_text(t, t.response.as_ref().unwrap()).is_none());
+            rt.click_by_role("button", clear);
+            assert_text(&mut rt, "1/1");
+        }
+    }
+
+    #[test]
+    fn oversized_recursive_jsonpath_result_never_falls_back_to_copying_the_source() {
+        // A small document, but each overlapping subtree contains the large string.
+        let raw = format!(
+            "{}\"{}\"{}",
+            "[".repeat(24),
+            "x".repeat(500_000),
+            "]".repeat(24)
+        );
+        let r = response(&raw, None);
+        let mut t = tab_with(Options {
+            jsonpath: "$..*".into(),
+            ..Default::default()
+        });
+        t.search = "xxx".into();
+        let display = prepare_body(&r, &t);
+        assert!(matches!(display.jsonpath, Some(JOutcome::TooLarge)));
+        assert!(search_body(&t, &r).hits.is_empty());
+        assert!(full_copy_text(&t, &r).is_none());
+        t.viewer.jsonpath = "$[0]".into();
+        let filtered = prepare_body(&r, &t);
+        assert!(Arc::ptr_eq(&filtered, &prepare_body(&r, &t)));
+        assert!(full_copy_text(&t, &r).unwrap().contains("xxx"));
+        t.viewer.jsonpath = "$[".into();
+        assert!(full_copy_text(&t, &r).is_none());
+    }
+
+    #[test]
+    fn raw_and_format_changes_refresh_find_and_copy_actions() {
+        let mut rt = runtime(response(r#"{"a":1}"#, Some("{\n  \"a\": 1\n}")));
+        rt.click_by_role("button", "Find in response");
+        rt.paste(": 1");
+        assert_text(&mut rt, "1/1");
+        rt.click_by_role("button", "Raw view");
+        assert_text(&mut rt, "No matches");
+        rt.click_by_role("button", "Pretty view");
+        assert_text(&mut rt, "1/1");
+        rt.click("viewer-filter");
+        rt.paste("$.a");
+        assert_text(&mut rt, "No matches");
+        rt.click_by_role("button", "Copy filtered JSON");
+        assert_eq!(rt.take_copy_request().as_deref(), Some("1"));
+        rt.click("viewer-mode-trigger");
+        rt.click_by_role("option", "Base64");
+        rt.click_by_role("button", "Copy Base64");
+        assert_eq!(rt.take_copy_request().as_deref(), Some("eyJhIjoxfQ=="));
+        rt.click("viewer-mode-trigger");
+        rt.click_by_role("option", "JSON");
+        rt.click_by_role("button", "Copy filtered JSON");
+        assert_eq!(rt.take_copy_request().as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn frames_reuse_one_display_and_search_per_response_including_misses() {
+        let xml = format!("<root>{}</root>", "<item>value</item>".repeat(28_000));
+        let mut rt = runtime(xml_response(&xml));
+        rt.click_by_role("button", "Find in response");
+        rt.paste("absent");
+        assert_text(&mut rt, "No matches");
+        let cached = |t: &crate::state::Tab| {
+            let cache = t.viewer.cache.0.borrow();
+            let entry = cache.as_ref().unwrap();
+            (entry.prepared.clone(), entry.search.clone().unwrap())
+        };
+        let (display, search) = cached(rt.state.tab());
+        assert!(matches!(display.kind, PrepKind::Text(_)));
+        for i in 0..3 {
+            rt.state
+                .edit(|r| r.set_url(format!("http://127.0.0.1/items/{i}")));
+            rt.invalidate();
+            rt.frame(1. / 60.);
+            let (same_display, same_search) = cached(rt.state.tab());
+            assert!(Arc::ptr_eq(&display, &same_display));
+            assert!(Arc::ptr_eq(&search, &same_search));
+        }
+        rt.click_by_role("button", "Match case");
+        let (still_xml, new_search) = cached(rt.state.tab());
+        assert!(Arc::ptr_eq(&display, &still_xml));
+        assert!(!Arc::ptr_eq(&search, &new_search));
+        rt.click("viewer-filter");
+        rt.paste("//item/text()");
+        assert_text(&mut rt, "1000+ matches");
+        let (filtered, filtered_search) = cached(rt.state.tab());
+        assert!(!Arc::ptr_eq(&display, &filtered));
+        rt.update(|s, _| {
+            s.new_tab();
+            let t = s.tab_mut();
+            t.response = Some(response(&"x".repeat(transport::MAX_PREVIEW_BYTES), None));
+            t.find = true;
+            t.search = "absent".into();
+        });
+        assert_text(&mut rt, "No matches");
+        let (large, miss) = cached(rt.state.tab());
+        assert!(matches!(large.kind, PrepKind::Source));
+        assert!(miss.hits.is_empty());
+        rt.invalidate();
+        rt.frame(1. / 60.);
+        assert!(Arc::ptr_eq(&miss, &cached(rt.state.tab()).1));
+        rt.update(|s, _| s.select(0));
+        assert_text(&mut rt, "1000+ matches");
+        let (back, back_search) = cached(rt.state.tab());
+        assert!(Arc::ptr_eq(&filtered, &back));
+        assert!(Arc::ptr_eq(&filtered_search, &back_search));
+        // Resend replaces Options even for a similar-looking response.
+        rt.update(|s, _| {
+            let t = s.tab_mut();
+            t.viewer = Options::default();
+            t.response = Some(xml_response("<root>absent</root>"));
+            t.search = "absent".into();
+            t.find = true;
+        });
+        assert_text(&mut rt, "1/1");
+        rt.click_by_role("button", "Copy XML");
+        assert_eq!(
+            rt.take_copy_request().as_deref(),
+            Some("<root>absent</root>")
+        );
+    }
+
+    #[test]
+    fn long_stream_and_expanded_payload_scroll_to_the_end_without_building_every_row() {
+        let mut state = State::default();
+        state.new_tab();
+        let tab = state.tab_mut();
+        let data = "row\n".repeat(39_600) + "last value";
+        let mut messages: Vec<_> = (0..4901)
+            .map(|_| transport::ServerEvent {
+                name: "message".into(),
+                data: "value".into(),
+                ..Default::default()
+            })
+            .collect();
+        messages.last_mut().unwrap().data = data.clone();
+        Events::batch(messages).append(tab);
+        tab.response = Some(response("event: message", None));
+        let mut rt =
+            rune::Runtime::new(state, crate::view, (1000., 800.), rune::Env::new(true, 1.));
+        rt.set_system_reduced_motion(true);
+        rt.frame(1. / 60.);
+        assert!(rt.find_all_by_role("button", "Next page").is_empty());
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("event-0"))
+        );
+        rt.update(|_, tx| tx.scroll_to_bottom_instant("events"));
+        rt.click("event-4900");
+        rt.update(|_, tx| tx.scroll_to_bottom_instant("event-data-4900"));
+        for _ in 0..4 {
+            rt.frame(1. / 60.);
+        }
+        let elements = rt.elements();
+        for prefix in ["event-", "block-"] {
+            let mounted = elements
+                .iter()
+                .filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with(prefix)))
+                .count();
+            assert!((1..100).contains(&mounted), "{prefix}: {mounted} mounted");
+        }
+        assert!(
+            elements
+                .iter()
+                .any(|e| e.text.as_deref() == Some("last value"))
+        );
+        rt.click_by_role("button", "Copy event data");
+        assert_eq!(rt.take_copy_request().as_deref(), Some(data.as_str()));
+    }
+
+    #[test]
+    fn event_rows_keep_long_ids_out_of_the_payload_and_copy_original_data() {
+        let id = "abc".repeat(120);
+        let data = format!(r#"{{"rows":[1,2],"name":"{}"}}"#, "x".repeat(300));
+        let rows = serde_json::json!(vec![1; PAGE_LINES]);
+        let raw = format!(
+            ": keep-alive\n\nid: {id}\nevent: dataset:chunk\ndata: {data}\n\nevent: rows\ndata: {rows}\n\n"
+        );
+        for width in [760., 1440.] {
+            let mut state = State::default();
+            state.new_tab();
+            state.sidebar_override = Some(true);
+            let mut r = response(&raw, None);
+            r.headers[0].1 = "Text/Event-Stream; charset=utf-8".into();
+            let tab = state.tab_mut();
+            Events::batch(vec![
+                transport::ServerEvent {
+                    name: "dataset:chunk".into(),
+                    id: id.clone(),
+                    data: data.clone(),
+                },
+                transport::ServerEvent {
+                    name: "rows".into(),
+                    data: rows.to_string(),
+                    ..Default::default()
+                },
+            ])
+            .append(tab);
+            tab.response = Some(r);
+            let mut rt =
+                rune::Runtime::new(state, crate::view, (width, 900.), rune::Env::new(true, 1.));
+            for &font in rune_theme_opencode::FONTS {
+                rt.add_font(font);
+            }
+            let (sans, mono) = rune_theme_opencode::FAMILIES;
+            rt.set_font_families(sans, mono);
+            rt.set_system_reduced_motion(true);
+            rt.click("event-0");
+            rt.settle_all();
+            let elements = rt.elements();
+            let body = elements
+                .iter()
+                .find(|e| {
+                    e.text
+                        .as_deref()
+                        .is_some_and(|s| s.starts_with("{\n  \"rows\":"))
+                })
+                .unwrap();
+            let [x, _, w, h] = body.rect;
+            assert!(x + w <= width && h > 7. * 19., "{:?} at {width}", body.rect);
+            rt.click_by_role("button", "Copy event ID");
+            assert_eq!(rt.take_copy_request().as_deref(), Some(id.as_str()));
+            rt.click_by_role("button", "Copy event data");
+            assert_eq!(rt.take_copy_request().as_deref(), Some(data.as_str()));
+            rt.click("event-1");
+            assert!(rt.find_all_by_role("button", "Next page").is_empty());
+            rt.update(|_, tx| tx.scroll_to_bottom_instant("event-data-1"));
+            for _ in 0..4 {
+                rt.frame(1. / 60.);
+            }
+            assert!(
+                rt.elements()
+                    .iter()
+                    .any(|e| e.text.as_deref().is_some_and(|s| s.ends_with("  1\n]")))
+            );
+            rt.click_by_role("button", "Copy event data");
+            assert_eq!(
+                rt.take_copy_request().as_deref(),
+                Some(rows.to_string().as_str())
+            );
+            rt.click_by_role("button", "Find in response");
+            assert!(
+                rt.elements()
+                    .iter()
+                    .any(|e| e.text.as_deref() == Some(&raw))
+            );
+            rt.click_by_role_in("body-tools", "button", "Close find");
+            rt.click_by_role("button", "Copy response");
+            assert_eq!(rt.take_copy_request().as_deref(), Some(raw.as_str()));
+        }
     }
 
     #[test]
@@ -1934,7 +2600,7 @@ mod tests {
         let prep = prepare_body(&r, &t);
         assert_eq!(prep.effective, EffectiveKind::Json);
         match &prep.kind {
-            PrepKind::Text(text) => assert_eq!(text.as_ref(), "[\n  1,\n  2\n]"),
+            PrepKind::Text(text) => assert_eq!(text, "[\n  1,\n  2\n]"),
             _ => panic!("filtered JSON should render as text"),
         }
         let t = tab_with(Options {
@@ -2007,6 +2673,7 @@ mod tests {
             prepare_body(&r, &t).xpath,
             Some(XOutcome::InvalidPath(_))
         ));
+        assert!(full_copy_text(&t, &r).is_none());
         // DTD bodies are rejected by the parser, with the reason kept.
         let r = xml_response("<!DOCTYPE root><root/>");
         let t = tab_with(Options {
@@ -2030,7 +2697,7 @@ mod tests {
         assert_eq!(prep.effective, EffectiveKind::Xml);
         assert!(matches!(prep.xpath, Some(XOutcome::InvalidXml(_))));
         match &prep.kind {
-            PrepKind::Text(text) => assert_eq!(text.as_ref(), "hello"),
+            PrepKind::Source => assert_eq!(prep.text(&plain, false), "hello"),
             _ => panic!("unparseable XML should fall back to raw text"),
         }
         assert!(prep.note.is_some());

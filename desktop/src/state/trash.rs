@@ -83,29 +83,36 @@ impl State {
                 "Restore or recreate the parent folder {parent} first."
             ));
         }
+        let names: HashSet<_> = entry
+            .requests
+            .iter()
+            .map(|r| (&r.folder, &r.name))
+            .collect();
         if entry
             .root
             .as_deref()
             .is_some_and(|path| self.folder_exists(path))
-            || entry.requests.iter().any(|old| {
-                self.ws
-                    .requests
-                    .iter()
-                    .any(|r| r.folder == old.folder && r.name == old.name)
-            })
+            || self
+                .ws
+                .requests
+                .iter()
+                .any(|r| names.contains(&(&r.folder, &r.name)))
         {
             return self.notify(
                 "Name conflict. Rename or move the existing item and try restoring again.",
             );
         }
-        if entry
+        let ids: HashSet<_> = entry
             .folder_ids
             .values()
             .chain(entry.requests.iter().map(|r| &r.id))
-            .any(|id| {
-                self.ws.folder_ids.values().any(|v| v == id)
-                    || self.ws.requests.iter().any(|r| &r.id == id)
-            })
+            .collect();
+        if self
+            .ws
+            .folder_ids
+            .values()
+            .chain(self.ws.requests.iter().map(|r| &r.id))
+            .any(|id| ids.contains(id))
         {
             return self.notify("Cannot restore: an existing item already uses this ID.");
         }
@@ -138,11 +145,20 @@ impl State {
         self.ws
             .pending_purge
             .extend(entry.requests.into_iter().map(|r| r.id));
-        self.recent
-            .retain(|r| !self.ws.pending_purge.contains(&r.id));
-        self.ws
-            .history
-            .retain(|h| !self.ws.pending_purge.contains(&h.request_id));
+        let purged: HashSet<_> = self.ws.pending_purge.iter().collect();
+        self.recent.retain(|r| !purged.contains(&r.id));
+        self.ws.history.retain(|h| !purged.contains(&h.request_id));
+        // A dirty tab can survive as an unsaved fork. Its in-flight request
+        // still belongs to the permanently deleted item, even after cleanup.
+        for run in self.tabs.iter_mut().filter_map(|t| t.running.as_mut()) {
+            if run
+                .history
+                .as_ref()
+                .is_some_and(|h| purged.contains(&h.request_id))
+            {
+                run.history = None;
+            }
+        }
         self.dismiss();
         self.persist();
         self.notify("Removed from Trash. Linked examples will be cleaned up after saving.");
@@ -213,6 +229,37 @@ mod tests {
     }
 
     #[test]
+    fn a_late_completion_or_cancellation_cannot_restore_purged_history() {
+        for cancel in [false, true] {
+            let mut s = workspace();
+            s.ws.remember = true;
+            let id = s.tab().request.id.clone();
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            s.edit(|r| r.url = format!("http://{}/pending", listener.local_addr().unwrap()));
+            s.send();
+            let attempt = s.tab().running.as_ref().unwrap().number;
+            s.manage(&id);
+            s.ask_delete();
+            s.delete();
+            assert_ne!(s.tab().request.id, id);
+            s.show(Dialog::Purge);
+            s.target = s.ws.trash[0].id.clone();
+            s.purge();
+            // A long-running send can outlive the storage worker's cleanup.
+            s.ws.pending_purge.clear();
+            if cancel {
+                s.send();
+            } else {
+                s.completed(s.tab().id, attempt, Err("Late response".into()));
+            }
+            assert!(s.tab().running.is_none());
+            assert!(s.ws.history.is_empty());
+            assert!(s.recent.is_empty());
+            assert!(s.tab().request.url.ends_with("/pending"));
+        }
+    }
+
+    #[test]
     fn undo_rename_and_deletion_preserve_edits_and_ids() {
         let mut s = workspace();
         let id = s.tab().request.id.clone();
@@ -272,6 +319,39 @@ mod tests {
         s.purge();
         assert!(s.ws.trash.is_empty());
         assert_eq!(s.ws.pending_purge, [id]);
+    }
+
+    #[test]
+    fn restoring_a_subtree_checks_all_ids_before_moving_any_requests() {
+        let mut s = super::super::tests::workspace();
+        let requests = |folder: &str| {
+            (0..2000)
+                .map(|i| Request {
+                    folder: folder.into(),
+                    name: format!("Request {i}"),
+                    revision: 1,
+                    ..Default::default()
+                })
+                .collect::<Vec<_>>()
+        };
+        s.ws.requests = requests("Other");
+        let archived = requests("Archived");
+        let collision = archived.last().unwrap().id.clone();
+        s.ws.trash.push(Trashed {
+            id: "trash".into(),
+            root: Some("Archived".into()),
+            folders: vec!["Archived".into()],
+            requests: archived,
+            ..Default::default()
+        });
+        s.ws.folder_ids.insert("Other".into(), collision);
+        s.restore_trash("trash");
+        assert!(s.notice.contains("already uses this ID"));
+        assert_eq!(s.ws.requests.len(), 2000);
+        s.ws.folder_ids.insert("Other".into(), model::id());
+        s.restore_trash("trash");
+        assert!(s.ws.trash.is_empty());
+        assert_eq!(s.ws.requests.len(), 4000);
     }
 
     #[test]

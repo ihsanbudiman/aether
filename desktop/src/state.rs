@@ -4,6 +4,10 @@ use crate::{
 };
 use model::{Auth, Environment, History, Request, Workspace, interchange};
 use rune::{Tx, Waker};
+#[cfg(test)]
+mod import_tests;
+#[cfg(test)]
+mod interaction_tests;
 mod recovery;
 mod trash;
 pub mod updates;
@@ -32,6 +36,8 @@ pub enum Dialog {
     Delete,
     Close,
     Quit,
+    UnsavedSecrets(Leave),
+    CredentialCleanup,
     Settings,
     Commands,
     Import,
@@ -54,10 +60,17 @@ pub enum Dialog {
     ProductionRun(usize),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Leave {
+    Quit,
+    Create,
+    Switch,
+    Delete,
+    Restart,
+}
+
 pub(crate) fn mutating(method: &str) -> bool {
-    !["GET", "HEAD", "OPTIONS", "TRACE"]
-        .iter()
-        .any(|m| method.trim().eq_ignore_ascii_case(m))
+    !matches!(method.trim(), "GET" | "HEAD" | "OPTIONS" | "TRACE")
 }
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 pub enum Pane {
@@ -129,7 +142,7 @@ pub struct Run {
     number: u64,
     cancel: Option<transport::Cancel>,
     pending: Option<PendingHttp>,
-    history: History,
+    history: Option<History>,
     scripts: model::automation::Collection,
     download: bool,
     draft: Request,
@@ -137,6 +150,7 @@ pub struct Run {
 }
 enum Update {
     Release(updates::Updater),
+    Events(u64, u64, crate::viewer::Events),
     Network(
         u64,
         u64,
@@ -176,12 +190,16 @@ pub struct Rename {
 #[derive(Default)]
 pub struct State {
     pub updater: updates::Updater,
+    pub preferences: model::Preferences,
+    pub settings_page: crate::settings::Page,
     pub appearance: crate::appearance::Appearance,
     initialize_appearance: bool,
     pub ws: Workspace,
     /// Registry ID of the open workspace; empty means the default one.
     pub workspace: String,
     pub workspaces: Vec<storage::WorkspaceInfo>,
+    workspace_job: Option<workspaces::Pending>,
+    pending_removals: std::collections::BTreeSet<String>,
     /// The opened workspace's Store, until setup() hands it to the writer.
     store: Option<storage::Store>,
     pub tabs: Vec<Tab>,
@@ -222,7 +240,6 @@ pub struct State {
     close_queue: Vec<u64>,
     close_focus: Option<u64>,
     pub sidebar_hidden: std::cell::Cell<bool>,
-    pub resizing_editor: bool,
     pub sidebar_override: Option<bool>,
     /// The collection runner has a tab in the strip.
     pub runner_tab: bool,
@@ -235,8 +252,11 @@ pub struct State {
     pub check: bool,
     pub target: String,
     pub preview: Option<interchange::Preview>,
+    pub import_page: usize,
     pub envs: Vec<Environment>,
     pub env_index: usize,
+    // Reveal validation errors without changing the intended active environment.
+    pub env_problem: Option<(usize, String)>,
     pub delete_env: bool,
     pub session_only: bool,
     pub notice: String,
@@ -287,13 +307,15 @@ impl State {
             s.ws.environments = Workspace::default().environments
         }
         s.ws.selected = s.ws.selected.min(s.ws.environments.len() - 1);
-        for id in s.ws.tabs.clone() {
-            if let Some(r) = s.ws.requests.iter().find(|r| r.id == id).cloned() {
-                s.push(r, false);
+        if s.ws.preferences.restore_tabs {
+            for id in s.ws.tabs.clone() {
+                if let Some(r) = s.ws.requests.iter().find(|r| r.id == id).cloned() {
+                    s.push(r, false);
+                }
             }
         }
         if s.tabs.is_empty() {
-            s.push(Request::default(), false)
+            s.push(s.ws.preferences.new_request(), false)
         }
         s.active = s
             .tabs
@@ -315,9 +337,7 @@ impl State {
         let sink = Sink(tx, wake);
         self.sink = Some(sink.clone());
         self.updates = Some(rx);
-        if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-            self.update_app(updates::Action::Startup);
-        }
+        self.update_app(updates::Action::Startup);
         if let Some(store) = self.store.take() {
             self.start_worker(store);
             if self.initialize_appearance {
@@ -356,6 +376,14 @@ impl State {
         ));
     }
     pub fn poll(&mut self, now: f64, tx: &mut Tx) -> bool {
+        if self.workspace_job.is_some() {
+            let done = self.poll_workspace();
+            if done {
+                tx.instant();
+            }
+            tx.wake_at(if done { now } else { now + 0.025 });
+            return done;
+        }
         // Resizing can unmount the tree and its overlay without a menu close event.
         if self.sidebar_hidden.get() {
             self.tree_menu = None;
@@ -381,16 +409,43 @@ impl State {
                 changed |= crate::protocols::poll(grpc, now, tx);
             }
         }
+        let mut event_batches = 0;
         while let Some(update) = self.updates.as_ref().and_then(|r| r.try_recv().ok()) {
             changed = true;
             use persistence::Event::*;
             match update {
                 Update::Release(status) => self.received_release(status),
-                Update::Network(id, num, result, media) => {
+                Update::Events(id, num, events) => {
                     if let Some(tab) = self
                         .tabs
                         .iter_mut()
                         .find(|t| t.id == id && t.running.as_ref().is_some_and(|r| r.number == num))
+                    {
+                        events.append(tab);
+                    }
+                    // A busy stream must yield to paint and Cancel even if the queue never empties.
+                    event_batches += 1;
+                    if event_batches == 32 {
+                        tx.wake_at(now);
+                        break;
+                    }
+                }
+                Update::Network(id, num, result, media) => {
+                    // The completed response adds its own toolbars and
+                    // remounts the list. Restore only this visible attempt.
+                    let t = self.tab();
+                    if t.id == id
+                        && result.is_ok()
+                        && t.running.as_ref().is_some_and(|r| r.number == num)
+                        && matches!(t.media, Some(crate::viewer::Media::Events(_)))
+                    {
+                        tx.scroll_to_instant("events", 0., t.viewer.stream_offset.get());
+                    }
+                    if let Some(tab) = self
+                        .tabs
+                        .iter_mut()
+                        .find(|t| t.id == id && t.running.as_ref().is_some_and(|r| r.number == num))
+                        && !matches!(&tab.media, Some(crate::viewer::Media::Events(e)) if !e.is_empty())
                     {
                         tab.media = media;
                     }
@@ -400,17 +455,10 @@ impl State {
                     self.received_versions(attempt, result)
                 }
                 Update::Storage(ExampleDeleted(path, deleted)) => {
-                    if deleted {
-                        self.examples.retain(|_, entries| {
-                            entries.retain(|entry| entry.path != path);
-                            !entries.is_empty()
-                        });
-                        self.responses.entries_removed(&path);
-                    } else {
-                        self.notify("Could not delete this example.");
-                    }
+                    crate::responses::delete_finished(self, &path, deleted);
                 }
                 Update::Storage(Purged(ids)) => {
+                    self.responses.purged(&ids);
                     let count = self.ws.pending_purge.len();
                     self.ws.pending_purge.retain(|id| !ids.contains(id));
                     self.examples.retain(|id, _| !ids.contains(id));
@@ -423,7 +471,11 @@ impl State {
                     if self.dialog == Dialog::None {
                         self.show(Dialog::Recovery);
                     } else {
-                        self.notify("Use Ctrl+K → Recover drafts to review unsaved requests.");
+                        self.notify(crate::ui::key_hint!(
+                            "Use ",
+                            "K",
+                            " → Recover drafts to review unsaved requests."
+                        ));
                     }
                 }
                 Update::Storage(AppearanceFailed) => self
@@ -433,6 +485,12 @@ impl State {
                 Update::Storage(SessionOnly) => {
                     self.session_only = true;
                     self.notify("Keyring unavailable. Secret changes are session-only. Check your keyring before quitting.")
+                }
+                Update::Storage(SecretsSaved) => {
+                    if self.session_only {
+                        self.notify("Secret changes saved to the keyring.");
+                    }
+                    self.session_only = false;
                 }
                 Update::Storage(Secret(id, value)) => {
                     if !self
@@ -458,6 +516,8 @@ impl State {
                 }
             }
         }
+        changed |= crate::responses::poll(self, now, tx);
+        changed |= self.poll_updates(now, tx);
         self.checkpoint_tabs(now, tx);
         if let Some(key) = self.focus.take() {
             tx.focus(key, true);
@@ -571,7 +631,7 @@ impl State {
         }
     }
     pub fn new_tab(&mut self) {
-        self.push(Request::default(), false);
+        self.push(self.ws.preferences.new_request(), false);
         self.focus = Some("url");
         self.fields.clear();
     }
@@ -726,6 +786,9 @@ impl State {
         self.persist()
     }
     pub fn can_quit(&mut self) -> bool {
+        if self.workspace_busy() {
+            return false;
+        }
         if let Some(i) = self.configs.iter().position(|c| c.dirty(&self.ws)) {
             self.active_config = Some(i);
             self.show(Dialog::Quit);
@@ -743,13 +806,65 @@ impl State {
         }
     }
     fn flush(&mut self) -> bool {
-        if let Some(worker) = &self.worker
-            && let Err(err) = worker.flush()
-        {
-            self.storage_error = err;
+        self.flush_for(Leave::Quit, "", false)
+    }
+    fn flush_for(&mut self, action: Leave, destination: &str, discard_secrets: bool) -> bool {
+        let unsaved = if let Some(worker) = &self.worker {
+            match worker.flush() {
+                Ok(()) => false,
+                Err(persistence::FlushError::Save(message)) => {
+                    self.storage_error = message;
+                    return false;
+                }
+                Err(persistence::FlushError::Secrets) => true,
+            }
+        } else {
+            self.session_only
+                && self
+                    .ws
+                    .environments
+                    .iter()
+                    .flat_map(|e| &e.variables)
+                    .any(|v| v.secret && !v.value.is_empty())
+        };
+        if unsaved && !discard_secrets {
+            self.session_only = true;
+            self.show(Dialog::UnsavedSecrets(action));
+            destination.clone_into(&mut self.target);
             return false;
         }
         true
+    }
+    pub fn retry_secrets(&mut self) {
+        self.dismiss();
+        if let Some(worker) = &self.worker {
+            worker.retry_secrets();
+            self.persist();
+            self.notify("Retrying the keyring save…");
+        }
+    }
+    pub fn leave_without_secrets(&mut self, tx: &mut Tx) {
+        let Dialog::UnsavedSecrets(action) = self.dialog else {
+            return;
+        };
+        let destination = std::mem::take(&mut self.target);
+        self.dismiss();
+        match action {
+            Leave::Quit => {
+                // A draft can be checkpointed again while the keyring
+                // warning is open. Retire it only after confirming exit.
+                self.discard_checkpoints();
+                if self.flush_for(action, "", true) {
+                    tx.quit();
+                }
+            }
+            Leave::Create => self.create_and_switch(destination, true),
+            Leave::Switch => {
+                self.switch_to(&destination, true);
+            }
+            Leave::Delete => self.remove_current_workspace(true),
+            Leave::Restart => self.restart(tx, true),
+        }
     }
     pub fn close_runner(&mut self) {
         crate::runner::dismiss(&mut self.runner);
@@ -824,12 +939,7 @@ impl State {
             .ws
             .scripts(&request.folder)
             .before(&request.pre_script, &mut vars);
-        if request.auth != Auth::Inherit {
-            return request.missing(&vars);
-        }
-        let mut draft = request.clone();
-        self.ws.resolve_auth(&mut draft);
-        draft.missing(&vars)
+        self.ws.missing_for(request, &vars)
     }
     pub fn production(&self) -> bool {
         self.ws
@@ -882,7 +992,9 @@ impl State {
                 cancel.cancel()
             };
             self.tab_mut().error = "Request cancelled.".into();
-            self.record(run.history, run.draft, "Cancelled", 0, 0);
+            if let Some(history) = run.history {
+                self.record(history, run.draft, "Cancelled", 0, 0);
+            }
             return;
         }
         let tab = self.tab();
@@ -964,6 +1076,10 @@ impl State {
         if binding.is_some() {
             vars = self.ws.vars_for(&pending.request.folder);
         }
+        let format = crate::viewer::MODES
+            .into_iter()
+            .find(|m| m.label(false) == self.ws.preferences.response_format)
+            .unwrap_or_default();
         let tab = self.tab_mut();
         tab.test_results.clear();
         tab.test_error.clear();
@@ -978,6 +1094,7 @@ impl State {
         tab.pane = Pane::Split;
         tab.page = 0;
         tab.viewer = Default::default();
+        tab.viewer.mode = format;
         tab.running = Some(Run {
             download,
             variables: vars,
@@ -986,7 +1103,7 @@ impl State {
             cancel: None,
             pending: Some(pending),
             scripts,
-            history,
+            history: Some(history),
         });
         if let Some(binding) = binding {
             crate::oauth::ensure(self, binding, crate::oauth::Waiter::Tab(id, num));
@@ -1037,15 +1154,24 @@ impl State {
         }
         let sink = self.sink.clone().unwrap();
         let client = self.network.as_ref().unwrap();
+        let progress = sink.clone();
+        let events = move |messages| {
+            progress.post(Update::Events(
+                id,
+                num,
+                crate::viewer::Events::batch(messages),
+            ));
+        };
         let complete = move |result: Result<transport::Response, String>| {
             let media = result.as_ref().ok().and_then(crate::viewer::Media::prepare);
             sink.post(Update::Network(id, num, Box::new(result), media))
         };
-        run.cancel = Some(if let Some(path) = path {
-            client.download(r, vars, timeout, path, complete)
-        } else {
-            client.send(r, vars, timeout, complete)
-        });
+        let limit = usize::from(self.ws.preferences.preview_mib.clamp(1, 10)) * 1024 * 1024;
+        run.cancel = Some(
+            client
+                .with_preview_limit(limit)
+                .send_with_events(r, vars, timeout, path, events, complete),
+        );
     }
     fn completed(&mut self, id: u64, num: u64, result: Result<transport::Response, String>) {
         let Some(t) = self
@@ -1087,7 +1213,9 @@ impl State {
         if run.download && t.response.is_some() {
             self.notify("Full response downloaded.");
         }
-        self.record(run.history, run.draft, &status, elapsed, bytes);
+        if let Some(history) = run.history {
+            self.record(history, run.draft, &status, elapsed, bytes);
+        }
     }
     fn record(&mut self, mut h: History, draft: Request, status: &str, ms: u64, bytes: usize) {
         let stamp = chrono::Local::now().format("%H:%M:%S");
@@ -1164,7 +1292,12 @@ fn folder_path(text: &str) -> Option<String> {
 }
 impl State {
     pub fn delete_sidebar_example(&mut self, path: std::path::PathBuf) {
-        if self.worker.as_ref().is_some_and(|w| w.delete_example(path)) {
+        if self
+            .worker
+            .as_ref()
+            .is_some_and(|w| w.delete_example(path.clone()))
+        {
+            crate::responses::delete_queued(self, path);
             self.dismiss();
         } else {
             self.notify("Example storage unavailable.");
@@ -1196,6 +1329,7 @@ impl State {
         self.detail.clear();
         self.preview = None;
         self.envs.clear();
+        self.env_problem = None;
         self.delete_env = false;
         self.fields.clear();
         if restore_query {
@@ -1217,6 +1351,12 @@ impl State {
     }
     pub fn settings(&mut self) {
         self.show(Dialog::Settings);
+        self.preferences = self.ws.preferences.clone();
+        self.settings_page = if self.updater.needs_attention() {
+            crate::settings::Page::Updates
+        } else {
+            crate::settings::Page::General
+        };
         self.input = self.ws.timeout.to_string();
         self.check = self.ws.remember;
     }
@@ -1252,8 +1392,30 @@ impl State {
     pub fn commands(&mut self) {
         self.show(Dialog::Commands);
     }
+    pub(crate) fn offers_command(&self, action: &str) -> bool {
+        match action {
+            "Run collection" => self.runner_view && !self.runner.running,
+            "Cancel run" => self.runner_view && self.runner.running,
+            "Save"
+            | "Send or cancel"
+            | "Find response"
+            | "Request settings"
+            | "OAuth 2.0"
+            | "Bulk edit"
+            | "Export"
+            | "Send and download"
+            | "Request versions"
+            | "Move request to Trash"
+            | "GraphQL schema"
+            | "Response timings" => !self.runner_view,
+            _ => true,
+        }
+    }
     pub fn command(&mut self, action: &str, tx: &mut Tx) {
         self.dismiss();
+        if !self.offers_command(action) {
+            return self.notify("Choose an action for the current tab.");
+        }
         if self.grpc_active()
             && matches!(
                 action,
@@ -1268,6 +1430,8 @@ impl State {
             return self.notify("Select an HTTP request to use this command.");
         }
         match action {
+            "Run collection" => crate::runner::start_run(self),
+            "Cancel run" => crate::runner::cancel(self),
             "Request versions" => self.show_versions(&self.tab().request.id.clone()),
             "Trash" => self.show(Dialog::Trash),
             "Move request to Trash" => {
@@ -1343,31 +1507,46 @@ impl State {
         self.env_index = self.ws.selected;
     }
     pub fn commit_environments(&mut self) {
+        let tab = self.tabs.get(self.active).map(|t| t.id);
         let mut names = HashSet::new();
-        for e in &mut self.envs {
+        let before: std::collections::HashMap<_, _> = self
+            .ws
+            .environments
+            .iter()
+            .flat_map(|e| &e.variables)
+            .map(|v| (v.id.as_str(), v.value.as_str()))
+            .collect();
+        for (index, e) in self.envs.iter_mut().enumerate() {
             e.name = e.name.trim().to_owned();
             if e.name.is_empty() || !names.insert(e.name.to_lowercase()) {
+                let key = format!("env{index}-name");
+                if let Some(tab) = tab {
+                    self.fields.select_name(tab, &key, &e.name);
+                }
+                self.env_problem = Some((index, key));
                 return self.notify("Use a unique name for each environment.");
             }
             e.variables
                 .retain(|v| !v.name.trim().is_empty() || !v.value.is_empty());
             let mut keys = HashSet::new();
-            for var in &mut e.variables {
+            for (row, var) in e.variables.iter_mut().enumerate() {
                 var.name = var.name.trim().to_owned();
                 if var.name.is_empty()
                     || var.name.contains(['{', '}'])
                     || !keys.insert(var.name.clone())
                 {
+                    let key = crate::environments::variable_name_key(index, row, var);
+                    if let Some(tab) = tab {
+                        self.fields.select_name(tab, &key, &var.name);
+                    }
+                    self.env_problem = Some((index, key));
                     return self.notify("Each variable needs a unique name without braces.");
                 }
                 if var.id.is_empty()
                     || var.secret
-                        && self
-                            .ws
-                            .environments
-                            .iter()
-                            .flat_map(|old| &old.variables)
-                            .any(|v| v.id == var.id && v.value != var.value)
+                        && before
+                            .get(var.id.as_str())
+                            .is_some_and(|&value| value != var.value)
                 {
                     var.id = model::id();
                 }
@@ -1378,14 +1557,20 @@ impl State {
         } else {
             self.session_only = true
         }
-        self.oauth_accounts.retain(|id, _| {
-            self.envs
+        if !self.oauth_accounts.is_empty() {
+            let retained: HashSet<_> = self
+                .envs
                 .iter()
                 .flat_map(|e| &e.variables)
-                .any(|v| v.secret && &v.id == id)
-        });
+                .filter(|v| v.secret)
+                .map(|v| v.id.as_str())
+                .collect();
+            self.oauth_accounts
+                .retain(|id, _| retained.contains(id.as_str()));
+        }
         self.ws.environments = std::mem::take(&mut self.envs);
         self.ws.selected = self.env_index;
+        crate::oauth::invalidate_replaced_session(self);
         self.dismiss();
         self.persist();
         if self.session_only {
@@ -1562,7 +1747,7 @@ impl State {
             Request {
                 folder: parent.into(),
                 auth: Auth::Inherit,
-                ..Default::default()
+                ..self.ws.preferences.new_request()
             },
             false,
         );
@@ -2009,15 +2194,38 @@ impl State {
         }
         match interchange::parse(&self.input) {
             Ok(mut preview) => {
+                // A workspace export can have loose requests alongside its roots.
+                // Give them a separate root before resolving names, IDs and auth.
+                if self
+                    .input
+                    .trim_start_matches('\u{feff}')
+                    .trim_start()
+                    .starts_with('{')
+                    && preview.requests.iter().any(|r| r.folder.is_empty())
+                {
+                    let mut path = "Imported".to_owned();
+                    for n in 2.. {
+                        if !preview.folder_ids.contains_key(&path) {
+                            break;
+                        }
+                        path = format!("Imported ({n})");
+                    }
+                    for r in preview.requests.iter_mut().filter(|r| r.folder.is_empty()) {
+                        r.folder.clone_from(&path);
+                    }
+                    preview.folder_ids.insert(path.clone(), model::id());
+                    preview.folders.push(path);
+                }
                 if let Err(reason) = crate::transfer::prepare(&self.ws, &mut preview) {
                     return self.notify(reason);
                 }
-                let mut names: HashSet<_> = self
-                    .ws
-                    .requests
-                    .iter()
-                    .map(|r| (r.folder.clone(), r.name.clone()))
-                    .collect();
+                // Prepared collections have fresh roots. Only drafts can share a
+                // folder with existing requests. Remember the next suffix per name.
+                let mut names = HashSet::new();
+                if preview.folders.is_empty() && preview.environment.is_none() {
+                    names.extend(self.ws.requests.iter().map(|r| (&r.folder, r.name.clone())));
+                }
+                let mut suffixes = std::collections::HashMap::new();
                 for r in &mut preview.requests {
                     if r.folder.trim().is_empty() {
                         r.folder = "Imported".into()
@@ -2025,18 +2233,25 @@ impl State {
                     if r.name.trim().is_empty() {
                         r.name = "Imported request".into()
                     }
-                    let original = r.name.clone();
-                    let mut n = 1;
-                    while !names.insert((r.folder.clone(), r.name.clone())) {
-                        n += 1;
+                    if names.insert((&r.folder, r.name.clone())) {
+                        continue;
+                    }
+                    let original = std::mem::take(&mut r.name);
+                    let n = suffixes
+                        .entry((&r.folder, original.clone()))
+                        .or_insert(2usize);
+                    loop {
                         r.name = format!("{original} ({n})");
+                        *n += 1;
+                        if names.insert((&r.folder, r.name.clone())) {
+                            break;
+                        }
                     }
-                    if n > 1 {
-                        preview
-                            .warnings
-                            .push(format!("Duplicate name. Importing as {}", r.name));
-                    }
+                    preview
+                        .warnings
+                        .push(format!("Duplicate name. Importing as {}", r.name));
                 }
+                self.import_page = 0;
                 self.preview = Some(preview);
                 self.dialog = Dialog::Preview;
             }
@@ -2060,10 +2275,7 @@ impl State {
         if preview.requests.is_empty() && preview.folders.is_empty() {
             return;
         }
-        let collection = self
-            .input
-            .trim_start_matches(['\u{feff}', ' ', '\n', '\r', '\t'])
-            .starts_with(['{', '[']);
+        let collection = !preview.folders.is_empty();
         if collection && self.worker.is_none() {
             return self.retry_storage();
         }
@@ -2083,23 +2295,30 @@ impl State {
             self.ws.folder_ids.extend(preview.folder_ids);
             self.ws.folder_auth.extend(preview.folder_auth);
             self.ws.folder_details.extend(preview.folder_details);
-            for path in preview.folders {
-                self.add_folder(&path);
-            }
-            for mut r in preview.requests {
-                r.revision = 1;
-                self.add_folder(&r.folder);
-                self.ws.requests.push(r);
-            }
+            // The parser emits every parent before its children, once each.
+            // prepare() reserved these roots against all existing folders.
+            self.ws.folders.extend(preview.folders);
+            self.ws
+                .requests
+                .extend(preview.requests.into_iter().map(|mut r| {
+                    r.revision = 1;
+                    r
+                }));
             if let Some(first) = first {
+                // Opening a saved request also persists the workspace.
                 self.open(&first);
             } else if let Some(path) = folder {
                 self.open_config(&path);
+                self.persist();
             }
             self.show_history(false);
-            self.persist();
-            let failed = crate::responses::import_examples(&self.ws, preview.examples);
-            crate::responses::reindex(self);
+            let failed = if preview.examples.is_empty() {
+                0
+            } else {
+                let failed = crate::responses::import_examples(&self.ws, preview.examples);
+                crate::responses::reindex(self);
+                failed
+            };
             if failed > 0 {
                 self.notify(&format!(
                     "Imported {count} requests. Could not save {failed} examples."
@@ -2130,10 +2349,14 @@ impl State {
                     tx.quit()
                 }
             }
+            Dialog::UnsavedSecrets(_) => self.retry_secrets(),
+            Dialog::CredentialCleanup => self.retry_credential_cleanup(),
             Dialog::Settings => {
                 let Ok(value @ 1..=3600) = self.input.trim().parse() else {
+                    self.settings_page = crate::settings::Page::Requests;
                     return self.notify("Timeout must be 1 to 3600 seconds.");
                 };
+                self.ws.preferences = self.preferences.clone();
                 self.ws.timeout = value;
                 self.ws.remember = self.check;
                 if !self.check {
@@ -2158,6 +2381,31 @@ pub(crate) mod tests {
     use super::*;
 
     #[test]
+    fn runner_commands_never_act_on_a_background_request() {
+        let mut state = State::default();
+        state.new_tab();
+        state.run_collection();
+        let mut rt = rune::Runtime::new(state, crate::view, (1024., 640.), rune::Env::default());
+        for action in [
+            "Send or cancel",
+            "Save",
+            "Request settings",
+            "Export",
+            "Bulk edit",
+            "OAuth 2.0",
+            "Request versions",
+        ] {
+            rt.update(|s, tx| {
+                s.commands();
+                s.command(action, tx);
+                assert_eq!(s.dialog, Dialog::None, "{action}");
+                assert!(s.runner_view && !s.tab().url_required, "{action}");
+                assert!(s.tab().running.is_none() && !s.runner.running);
+            });
+        }
+    }
+
+    #[test]
     fn production_writes_prompt_each_time_and_cancel_clears_download() {
         let mut s = State::default();
         s.new_tab();
@@ -2174,6 +2422,12 @@ pub(crate) mod tests {
         s.tab_mut().request.method = "GET".into();
         s.send();
         assert_eq!(s.dialog, Dialog::None);
+        for custom in ["get", "Get", "Head", "options", "Trace"] {
+            s.tab_mut().request.method = custom.into();
+            s.send();
+            assert_eq!(s.dialog, Dialog::ProductionSend, "{custom}");
+            s.dismiss();
+        }
         s.ws.environments[s.ws.selected].name = "Product development".into();
         assert!(!s.production());
     }
@@ -2366,6 +2620,68 @@ pub(crate) mod tests {
         s.ask_delete();
         assert_eq!(s.dialog, Dialog::None);
         assert!(s.folder_exists("People"));
+    }
+
+    #[test]
+    fn live_events_are_visible_before_eof_and_survive_cancel_but_not_a_new_attempt() {
+        use std::{
+            io::{BufRead, BufReader, Write},
+            net::TcpListener,
+            time::Duration,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (release, wait) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            for line in BufReader::new(&socket).lines() {
+                if line.unwrap().is_empty() {
+                    break;
+                }
+            }
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\nevent: first\ndata: hello\n\n").unwrap();
+            wait.recv_timeout(Duration::from_secs(10)).unwrap();
+        });
+        let mut s = workspace();
+        let (wake, notifications) = mpsc::channel();
+        s.sink.as_mut().unwrap().1 = std::sync::Arc::new(move || {
+            let _ = wake.send(());
+        });
+        s.edit(|r| r.set_url(url));
+        s.send();
+        let id = s.tab().id;
+        let num = s.tab().running.as_ref().unwrap().number;
+        s.new_tab();
+        let mut rt = rune::Runtime::new(s, crate::view, (1000., 800.), rune::Env::new(true, 1.));
+        // Header and first message each wake the UI. The server cannot finish yet.
+        for _ in 0..2 {
+            notifications.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        rt.update(|s, tx| {
+            s.poll(0., tx);
+            assert!(s.tab().media.is_none());
+            s.select(0);
+            assert!(s.tab().running.is_some() && s.tab().response.is_none());
+        });
+        rt.click("event-0");
+        rt.click_by_role("button", "Copy event data");
+        assert_eq!(rt.take_copy_request().as_deref(), Some("hello"));
+        rt.click_by_role("button", "Cancel stream");
+        assert!(rt.state.tab().running.is_none());
+        rt.click_by_role("button", "Copy event data");
+        assert_eq!(rt.take_copy_request().as_deref(), Some("hello"));
+        release.send(()).unwrap();
+        server.join().unwrap();
+        rt.update(|s, tx| {
+            s.edit(|r| r.set_url("invalid://new".into()));
+            s.send();
+            s.sink
+                .as_ref()
+                .unwrap()
+                .post(Update::Events(id, num, Default::default()));
+            s.poll(0., tx);
+            assert!(s.tab().media.is_none());
+        });
     }
 
     #[test]

@@ -17,14 +17,25 @@ pub(super) struct Browser {
 // Compare JSON fields instead of aligning whole documents on each keystroke.
 // Retain a bounded window at the first changed byte of each large value.
 fn difference(old: &Request, saved: &Request) -> String {
-    let before = serde_json::to_value(old).unwrap_or_default();
-    let after = serde_json::to_value(saved).unwrap_or_default();
+    let fields = |request: &Request| {
+        let Value::Object(mut object) = serde_json::to_value(request).ok()? else {
+            return None;
+        };
+        // The persisted format omits false, but the comparison needs both modes.
+        object.insert("graphql".into(), Value::Bool(request.graphql));
+        Some(object)
+    };
     let mut out = String::new();
-    let Some(fields) = before.as_object() else {
+    let (Some(before), Some(after)) = (fields(old), fields(saved)) else {
         return "Cannot compare these versions.".into();
     };
-    for (key, value) in fields {
-        if key == "revision" || value == &after[key] {
+    for key in before
+        .keys()
+        .chain(after.keys().filter(|key| !before.contains_key(*key)))
+    {
+        let value = before.get(key).unwrap_or(&Value::Null);
+        let current = after.get(key).unwrap_or(&Value::Null);
+        if key == "revision" || value == current {
             continue;
         }
         let render = |v: &Value| match v {
@@ -32,7 +43,7 @@ fn difference(old: &Request, saved: &Request) -> String {
             other => other.to_string(),
         };
         let a = render(value);
-        let b = render(&after[key]);
+        let b = render(current);
         let shared = a.bytes().zip(b.bytes()).take_while(|(a, b)| a == b).count();
         for (prefix, text) in [("−", a), ("+", b)] {
             let start = text.floor_char_boundary(shared.saturating_sub(100));
@@ -151,6 +162,21 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn version_diff_includes_graphql_mode_in_both_directions() {
+        let json = Request {
+            body_kind: model::Body::Json,
+            body: r#"{"query":"{hello}"}"#.into(),
+            ..Default::default()
+        };
+        let graphql = Request {
+            graphql: true,
+            ..json.clone()
+        };
+        assert!(difference(&json, &graphql).contains("+ graphql: true"));
+        assert!(difference(&graphql, &json).contains("− graphql: true"));
+    }
 
     #[test]
     fn restoring_older_version_preserves_open_edits_and_saved_content() {

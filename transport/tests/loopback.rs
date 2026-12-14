@@ -292,6 +292,133 @@ fn rejects_conflicts_invalid_data_and_keeps_errors_private() {
 }
 
 #[test]
+fn live_stream_crosses_the_preview_limit_and_the_request_deadline_before_eof() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (next, wait) = mpsc::channel();
+    let server = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        for line in BufReader::new(&socket).lines() {
+            if line.unwrap().is_empty() {
+                break;
+            }
+        }
+        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: Text/Event-Stream; charset=utf-8\r\nConnection: close\r\n\r\n: alive\n\nevent: first\ndata: hi\n\n").unwrap();
+        wait.recv_timeout(WAIT).unwrap();
+        socket.write_all(b"id: big\nevent: rows\ndata: ").unwrap();
+        socket
+            .write_all(&vec![b'x'; MAX_PREVIEW_BYTES + 1])
+            .unwrap();
+        socket.write_all(b"\n\ndata: last\n\n").unwrap();
+        wait.recv_timeout(WAIT).unwrap();
+    });
+    let client = Client::new().unwrap();
+    let (tx, rows) = mpsc::channel();
+    let (done, result) = mpsc::channel();
+    let _cancel = client.send_with_events(
+        draft(url),
+        Vars::new(),
+        1,
+        None,
+        move |batch| {
+            for event in batch {
+                tx.send(event).unwrap();
+            }
+        },
+        move |response| done.send(response).unwrap(),
+    );
+    assert_eq!(rows.recv_timeout(WAIT).unwrap().data, "hi");
+    assert!(matches!(
+        result.recv_timeout(Duration::from_millis(1100)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    next.send(()).unwrap();
+    let big = rows.recv_timeout(WAIT).unwrap();
+    assert_eq!(big.id, "big");
+    assert_eq!(big.data.len(), MAX_PREVIEW_BYTES + 1);
+    assert_eq!(rows.recv_timeout(WAIT).unwrap().data, "last");
+    next.send(()).unwrap();
+    let response = result.recv_timeout(WAIT).unwrap().unwrap();
+    server.join().unwrap();
+    assert!(!response.truncated);
+    assert_eq!(response.bytes, response.raw.len());
+    assert!(response.raw.starts_with(": alive\n\n"));
+    assert!(response.raw.ends_with("x\n\ndata: last\n\n"));
+}
+
+#[test]
+fn smaller_desktop_previews_keep_the_full_download() {
+    let client = Client::new().unwrap().with_preview_limit(4);
+    let (url, _) = reply("200 OK", "Content-Type: text/plain\r\n", b"abcdefgh");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("download");
+    let (done, result) = mpsc::channel();
+    let _cancel = client.send_with_events(
+        draft(url),
+        Vars::new(),
+        5,
+        Some(path.clone()),
+        |_| panic!("unexpected event"),
+        move |response| done.send(response).unwrap(),
+    );
+    let response = result.recv_timeout(WAIT).unwrap().unwrap();
+    assert!(response.truncated);
+    assert_eq!(response.body_bytes(), b"abcd");
+    assert_eq!(std::fs::read(path).unwrap(), b"abcdefgh");
+}
+
+#[test]
+fn preview_uses_decoded_length_without_waiting_for_a_byte_past_the_limit() {
+    let client = Client::new().unwrap();
+    let preview = |url, limit| {
+        let (done, result) = mpsc::channel();
+        let _cancel = client.with_preview_limit(limit).send_with_events(
+            draft(url),
+            Vars::new(),
+            2,
+            None,
+            |_| panic!("unexpected event"),
+            move |response| done.send(response).unwrap(),
+        );
+        result.recv_timeout(WAIT).unwrap().unwrap()
+    };
+    // The server promises two bytes but stalls after the first.
+    let (url, _) = serve(None);
+    let response = preview(url, 1);
+    assert!(response.truncated);
+    assert_eq!(response.body_bytes(), b"a");
+
+    // The wire length of gzip("abcd") exceeds the exact decoded preview.
+    let gzip = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\x4b\x4c\x4a\x4e\x01\x00\x11\xcd\x82\xed\x04\x00\x00\x00";
+    let (url, _) = reply("200 OK", "Content-Encoding: gzip\r\n", gzip);
+    let response = preview(url, 4);
+    assert!(!response.truncated);
+    assert_eq!(response.body_bytes(), b"abcd");
+}
+
+#[test]
+fn desktop_stream_detection_does_not_uncap_an_ordinary_response() {
+    let client = Client::new().unwrap();
+    let (url, _) = reply(
+        "200 OK",
+        "Content-Type: text/plain\r\n",
+        &vec![b'x'; MAX_PREVIEW_BYTES + 1],
+    );
+    let (done, result) = mpsc::channel();
+    let _cancel = client.send_with_events(
+        draft(url),
+        Vars::new(),
+        5,
+        None,
+        |_| panic!("plain text must not emit events"),
+        move |response| done.send(response).unwrap(),
+    );
+    let response = result.recv_timeout(WAIT).unwrap().unwrap();
+    assert!(response.truncated);
+    assert_eq!(response.bytes, MAX_PREVIEW_BYTES);
+}
+
+#[test]
 fn cancellation_and_body_timeout_do_not_block_new_sends() {
     let client = Client::new().unwrap();
     let (base, wire) = serve(None);
@@ -679,4 +806,140 @@ fn per_request_timeout_overrides_workspace() {
             .unwrap()
             .contains("timed out")
     );
+}
+
+#[test]
+fn cancelling_inside_a_decoded_event_batch_stops_the_response() {
+    let client = Client::new().unwrap();
+    // gzip("data: hi\n\n" repeated 4096 times), small enough to arrive in one read.
+    let gzip = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\xed\xc6\xb1\x09\x00\x30\x08\x00\xb0\xdd\x2b\x7a\x47\xbf\x11\x1c\xda\xdd\xff\xf1\x0e\x21\x99\x52\xd9\x79\xcf\xfb\x11\x65\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\xb6\x76\x03\xd9\xed\x44\x83\x00\xa0\x00\x00";
+    let (url, _) = reply(
+        "200 OK",
+        "Content-Type: text/event-stream\r\nContent-Encoding: gzip\r\n",
+        gzip,
+    );
+    let (handle, cancel) = mpsc::channel::<Cancel>();
+    let (done, result) = mpsc::channel();
+    let (seen, batches) = mpsc::channel();
+    let mut first = true;
+    let request = client.send_with_events(
+        draft(url),
+        Vars::new(),
+        3,
+        None,
+        move |batch| {
+            if !batch.is_empty() {
+                seen.send(batch.len()).unwrap();
+                if first {
+                    first = false;
+                    cancel.recv_timeout(WAIT).unwrap().cancel();
+                }
+            }
+        },
+        move |response| done.send(response).unwrap(),
+    );
+    handle.send(request).unwrap();
+    let response = result.recv_timeout(WAIT).unwrap();
+    assert_eq!(response.err().as_deref(), Some("Request cancelled."));
+    assert_eq!(batches.try_iter().count(), 1);
+}
+
+#[test]
+fn plain_text_event_header_at_the_preview_boundary_waits_for_its_data() {
+    for (start, middle, end) in [
+        (": heartbeat\nevent: progress\n", "", "data: hi\n\n"),
+        ("event: progress", "\n", "data: hi\n\n"),
+        ("data: hi\n", "eve", "nt: progress\n\n"),
+        ("event: progress\r", "\ndata", ": hi\r\n\r\n"),
+        ("event: progress\n", "id: 1\n", "data: hi\n\n"),
+    ] {
+        split_named_event(start, middle, end);
+    }
+}
+
+fn split_named_event(start: &'static str, middle: &'static str, end: &'static str) {
+    let client = Client::new().unwrap().with_preview_limit(start.len());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (resume, wait) = mpsc::channel();
+    let (sent, ready) = mpsc::channel();
+    let server = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        for line in BufReader::new(&socket).lines() {
+            if line.unwrap().is_empty() {
+                break;
+            }
+        }
+        write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n",
+            start.len() + middle.len() + end.len()
+        )
+        .unwrap();
+        for part in [start, middle].into_iter().filter(|v| !v.is_empty()) {
+            socket.write_all(part.as_bytes()).unwrap();
+            sent.send(()).unwrap();
+            if wait.recv_timeout(WAIT).is_err() {
+                return;
+            }
+        }
+        socket.write_all(end.as_bytes()).unwrap();
+    });
+    let (tx, rows) = mpsc::channel();
+    let (done, result) = mpsc::channel();
+    let _cancel = client.send_with_events(
+        draft(url),
+        Vars::new(),
+        3,
+        None,
+        move |events| {
+            for event in events {
+                tx.send(event).unwrap();
+            }
+        },
+        move |response| done.send(response).unwrap(),
+    );
+    for part in [start, middle].into_iter().filter(|v| !v.is_empty()) {
+        ready.recv_timeout(WAIT).unwrap();
+        assert!(
+            matches!(
+                result.recv_timeout(Duration::from_millis(45)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ),
+            "preview returned during {part:?} in {start:?}"
+        );
+        resume.send(()).unwrap();
+    }
+    server.join().unwrap();
+    let response = result.recv_timeout(WAIT).unwrap().unwrap();
+    assert!(!response.truncated);
+    let row = rows.try_recv().unwrap();
+    assert_eq!(row.name, "progress");
+    assert_eq!(row.data, "hi");
+    assert_eq!(response.raw, format!("{start}{middle}{end}"));
+}
+
+#[test]
+fn structured_query_substitution_uses_exact_names_and_encodes_only_replacements() {
+    let client = Client::new().unwrap();
+    let (url, wire) = reply("200 OK", "", b"ok");
+    let mut r = draft("{{origin}}/list?flag&existing=a%2fb#keep".into());
+    r.set_url(r.url.clone());
+    r.params.push(row("{{key}}", "a & {{a+b}}"));
+    r.params.push(row("p", "{{name&x=y#z}}"));
+    r.sync_url();
+    r.set_url(r.url.clone());
+    assert_eq!(r.params.len(), 4);
+    assert_eq!(r.params[2].value, "a & {{a+b}}");
+    assert_eq!(r.params[3].value, "{{name&x=y#z}}");
+    let vars = Vars::from([
+        ("origin".into(), url),
+        ("key".into(), "n=1".into()),
+        ("a+b".into(), "a&b+#c %2F".into()),
+        ("a%2Bb".into(), "wrong".into()),
+        ("name&x=y#z".into(), "{{inner}}".into()),
+    ]);
+    execute(&client, r, vars).unwrap();
+    let sent = wire.recv_timeout(WAIT).unwrap();
+    assert!(sent.starts_with("GET /list?flag&existing=a%2fb&n%3D1=a+%26+a%26b%2B%23c+%252F&p=%7B%7Binner%7D%7D HTTP/1.1"), "{sent}");
 }

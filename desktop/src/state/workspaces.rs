@@ -1,11 +1,164 @@
 //! Several local workspaces, one open at a time. Switching closes the open
 //! workspace as quitting would, so unsaved drafts and running requests stop
 //! it, then replaces every piece of UI state with the other workspace.
-use super::{Dialog, State};
+use super::{Dialog, Leave, State};
 use crate::persistence;
+use std::collections::BTreeSet;
 use storage::DEFAULT_WORKSPACE;
 
 const DEFAULT_NAME: &str = "Personal workspace";
+
+// The switch is atomic from the user's perspective. Keep the active editor
+// behind a modal while the worker drains or disk operations are in progress.
+#[derive(Clone)]
+enum Operation {
+    Switch(String),
+    Create(String),
+    Rename(String),
+    Delete,
+    RetryCleanup,
+}
+
+impl Operation {
+    fn leave(&self) -> Option<(Leave, &str)> {
+        match self {
+            Self::Switch(id) => Some((Leave::Switch, id)),
+            Self::Create(name) => Some((Leave::Create, name)),
+            Self::Delete => Some((Leave::Delete, "")),
+            Self::Rename(_) | Self::RetryCleanup => None,
+        }
+    }
+}
+
+pub(super) struct Pending {
+    operation: Operation,
+    receiver: std::sync::mpsc::Receiver<Reply>,
+}
+
+// The UI cannot edit a workspace during a handoff. Returning the previous
+// owner on failure keeps the SQLite writer lock and any unsaved keyring edits.
+struct Owner {
+    worker: Option<persistence::Worker>,
+    store: Option<storage::Store>,
+    removals: BTreeSet<String>,
+}
+
+impl Owner {
+    fn close(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            worker.close();
+        }
+        self.store = None;
+    }
+}
+
+struct Opened {
+    id: String,
+    data: (storage::Store, model::Workspace),
+    warning: Option<String>,
+}
+
+struct Reply {
+    previous: Owner,
+    registry: Option<storage::Registry>,
+    result: Result<Option<Opened>, persistence::FlushError>,
+}
+
+fn change(
+    current: &str,
+    operation: Operation,
+    previous: &mut Owner,
+) -> Result<Option<Opened>, String> {
+    let id = match operation {
+        Operation::RetryCleanup => return Ok(None),
+        Operation::Create(name) => {
+            let (info, data) = storage::create_and_open_workspace(&name)?;
+            previous.close();
+            return Ok(Some(Opened {
+                id: info.id,
+                data,
+                warning: None,
+            }));
+        }
+        Operation::Rename(name) => {
+            storage::rename_workspace(current, &name)?;
+            return Ok(None);
+        }
+        Operation::Switch(id) => id,
+        Operation::Delete => {
+            let data = persistence::open(DEFAULT_WORKSPACE)?;
+            let mut closed = false;
+            let result = storage::remove_workspace_after_close(current, || {
+                if let Some(worker) = previous.worker.take() {
+                    previous.removals.extend(
+                        worker
+                            .close_with_pending_ids()
+                            .iter()
+                            .map(|id| storage::secret_key(current, id)),
+                    );
+                }
+                previous.store = None;
+                closed = true;
+            });
+            // A failure before the lock handoff leaves the old writer active.
+            let warning = match result {
+                Err(error) if !closed => return Err(error),
+                outcome => outcome.err(),
+            };
+            return Ok(Some(Opened {
+                id: DEFAULT_WORKSPACE.into(),
+                data,
+                warning,
+            }));
+        }
+    };
+    let data = persistence::open(&id)?;
+    previous.close();
+    let warning = storage::set_last_workspace(&id)
+        .err()
+        .map(|error| format!("Couldn't save the startup workspace. {error}"));
+    Ok(Some(Opened { id, data, warning }))
+}
+
+fn perform(
+    current: String,
+    operation: Operation,
+    mut previous: Owner,
+    discard_secrets: bool,
+    mut remove_secret: impl FnMut(&str) -> Result<(), String>,
+) -> Reply {
+    if operation.leave().is_some()
+        && let Some(worker) = &previous.worker
+        && let Err(error) = worker.flush()
+        && !(discard_secrets && error == persistence::FlushError::Secrets)
+    {
+        previous.removals.clear();
+        return Reply {
+            previous,
+            registry: None,
+            result: Err(error),
+        };
+    }
+    let cleanup = matches!(operation, Operation::Delete | Operation::RetryCleanup);
+    let retry = matches!(operation, Operation::RetryCleanup);
+    let result = change(&current, operation, &mut previous).map_err(persistence::FlushError::Save);
+    // Never remove credentials for a workspace whose files may still exist.
+    // Complete keyring work on this thread before the app may quit.
+    if cleanup && matches!(&result, Ok(None) | Ok(Some(Opened { warning: None, .. }))) {
+        previous.removals.retain(|key| remove_secret(key).is_err());
+    } else {
+        previous.removals.clear();
+    }
+    Reply {
+        previous,
+        registry: if retry {
+            None
+        } else {
+            storage::Registry::load().ok()
+        },
+        result,
+    }
+}
 
 impl State {
     pub fn workspace_id(&self) -> &str {
@@ -16,6 +169,18 @@ impl State {
         }
     }
 
+    pub(crate) fn owns_workspace(&self) -> bool {
+        self.store.is_some() || self.worker.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_store(store: storage::Store) -> Self {
+        Self {
+            store: Some(store),
+            ..Self::default()
+        }
+    }
+
     pub fn workspace_name(&self) -> &str {
         self.workspaces
             .iter()
@@ -23,6 +188,7 @@ impl State {
             .map_or(DEFAULT_NAME, |w| w.name.as_str())
     }
 
+    #[cfg(test)]
     fn refresh_workspaces(&mut self) {
         if let Ok(registry) = storage::Registry::load() {
             self.workspaces = registry.workspaces;
@@ -51,38 +217,171 @@ impl State {
         busy.then_some("Cancel or finish running requests before switching workspaces.")
     }
 
-    /// Open another workspace in place of this one. Returns whether it did.
-    pub fn switch_workspace(&mut self, id: &str) -> bool {
-        self.fields.menu = None;
-        if id == self.workspace_id() {
+    pub fn workspace_progress(&self) -> Option<&'static str> {
+        Some(match &self.workspace_job.as_ref()?.operation {
+            Operation::Switch(_) => "Opening workspace…",
+            Operation::Create(_) => "Creating workspace…",
+            Operation::Rename(_) => "Renaming workspace…",
+            Operation::Delete => "Deleting workspace…",
+            Operation::RetryCleanup => "Removing workspace credentials…",
+        })
+    }
+
+    pub(super) fn workspace_busy(&mut self) -> bool {
+        if self.workspace_job.is_some() {
             return true;
         }
-        if let Some(why) = self.switch_blocker() {
-            self.notify(why);
+        if !self.pending_removals.is_empty() {
+            self.show(Dialog::CredentialCleanup);
+            return true;
+        }
+        false
+    }
+
+    pub fn leave_credentials(&mut self) {
+        self.pending_removals.clear();
+        self.dismiss();
+    }
+
+    pub fn retry_credential_cleanup(&mut self) {
+        if !self.pending_removals.is_empty() {
+            self.schedule_workspace(Operation::RetryCleanup, false);
+        }
+    }
+
+    /// Returns whether the switch started. Only completion replaces the editor.
+    pub fn switch_workspace(&mut self, id: &str) -> bool {
+        self.switch_to(id, false)
+    }
+
+    pub(super) fn switch_to(&mut self, id: &str, discard_secrets: bool) -> bool {
+        self.fields.menu = None;
+        if id == self.workspace_id() && self.owns_workspace() {
+            return true;
+        }
+        self.schedule_workspace(Operation::Switch(id.into()), discard_secrets)
+    }
+
+    pub(super) fn create_and_switch(&mut self, name: String, discard_secrets: bool) {
+        self.schedule_workspace(Operation::Create(name), discard_secrets);
+    }
+
+    fn schedule_workspace(&mut self, operation: Operation, discard_secrets: bool) -> bool {
+        self.schedule_with_keyring(operation, discard_secrets, storage::delete_secret)
+    }
+
+    fn schedule_with_keyring(
+        &mut self,
+        operation: Operation,
+        discard_secrets: bool,
+        remove: impl FnMut(&str) -> Result<(), String> + Send + 'static,
+    ) -> bool {
+        if self.workspace_job.is_some()
+            || (!matches!(operation, Operation::RetryCleanup) && !self.pending_removals.is_empty())
+        {
+            if self.workspace_job.is_none() {
+                self.show(Dialog::CredentialCleanup);
+            }
             return false;
         }
-        self.discard_checkpoints();
-        // Every queued snapshot and keyring edit must land before closing.
-        if !self.flush() {
-            return false;
-        }
-        let opened = match persistence::open(id) {
-            Ok(opened) => opened,
-            Err(e) => {
-                self.notify(&format!("Cannot open that workspace. {e}"));
+        if let Some((leave, destination)) = operation.leave() {
+            if let Some(why) = self.switch_blocker() {
+                self.notify(why);
                 return false;
             }
+            self.discard_checkpoints();
+            if self.worker.is_none() && !self.flush_for(leave, destination, discard_secrets) {
+                return false;
+            }
+        }
+        let current = self.workspace_id().to_owned();
+        let previous = Owner {
+            worker: self.worker.take(),
+            store: self.store.take(),
+            removals: match operation {
+                Operation::Delete => persistence::secret_keys(&current, &self.ws.environments),
+                Operation::RetryCleanup => self.pending_removals.clone(),
+                _ => BTreeSet::new(),
+            },
         };
-        self.replace_with(id, opened);
-        let _ = storage::set_last_workspace(id);
-        self.refresh_workspaces();
-        let name = self.workspace_name().to_owned();
-        self.notify(&format!("Opened {name}."));
+        let (tx, receiver) = std::sync::mpsc::channel();
+        self.workspace_job = Some(Pending {
+            operation: operation.clone(),
+            receiver,
+        });
+        std::thread::spawn(move || {
+            let _ = tx.send(perform(
+                current,
+                operation,
+                previous,
+                discard_secrets,
+                remove,
+            ));
+        });
+        true
+    }
+
+    pub(super) fn poll_workspace(&mut self) -> bool {
+        use std::sync::mpsc::TryRecvError;
+        let Some(job) = &self.workspace_job else {
+            return false;
+        };
+        let reply = match job.receiver.try_recv() {
+            Ok(reply) => reply,
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Disconnected) => {
+                self.workspace_job = None;
+                self.storage_error = "Workspace operation stopped. Reopen the workspace.".into();
+                return true;
+            }
+        };
+        let operation = self.workspace_job.take().unwrap().operation;
+        self.worker = reply.previous.worker;
+        self.store = reply.previous.store;
+        let old_name = self.workspace_name().to_owned();
+        if let Some(registry) = reply.registry {
+            self.workspaces = registry.workspaces;
+        }
+        let removals = reply.previous.removals;
+        match reply.result {
+            Err(persistence::FlushError::Save(message)) => self.notify(&message),
+            Err(persistence::FlushError::Secrets) => {
+                if let Some((action, destination)) = operation.leave() {
+                    self.session_only = true;
+                    self.show(Dialog::UnsavedSecrets(action));
+                    destination.clone_into(&mut self.target);
+                }
+            }
+            Ok(None) => {
+                self.dismiss();
+                if matches!(operation, Operation::RetryCleanup) {
+                    self.pending_removals.clear();
+                    if removals.is_empty() {
+                        self.notify("Removed the remaining workspace credentials.");
+                    }
+                }
+            }
+            Ok(Some(opened)) => {
+                let deleting = matches!(operation, Operation::Delete);
+                self.replace_with(&opened.id, opened.data);
+                if let Some(message) = opened.warning {
+                    self.notify(&message);
+                } else if deleting && removals.is_empty() {
+                    self.notify(&format!("Deleted {old_name}."));
+                } else if !deleting {
+                    self.notify(&format!("Opened {}.", self.workspace_name()));
+                }
+            }
+        }
+        if !removals.is_empty() {
+            self.pending_removals = removals;
+            self.show(Dialog::CredentialCleanup);
+        }
         true
     }
 
     /// Close the writer, then rebuild all state from the opened workspace.
-    fn replace_with(&mut self, id: &str, opened: (storage::Store, model::Workspace)) {
+    pub(super) fn replace_with(&mut self, id: &str, opened: (storage::Store, model::Workspace)) {
         if let Some(worker) = self.worker.take() {
             worker.close();
         }
@@ -99,8 +398,8 @@ impl State {
             ..State::default()
         };
         // Late events, such as a keyring value read for the old workspace.
-        while let Some(event) = next.updates.as_ref().and_then(|rx| rx.try_recv().ok()) {
-            if let super::Update::Release(status) = event {
+        while let Some(_event) = next.updates.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            if let super::Update::Release(status) = _event {
                 next.received_release(status);
             }
         }
@@ -125,10 +424,21 @@ impl State {
         self.input = self.workspace_name().to_owned();
     }
 
+    fn can_delete_workspace(&mut self) -> bool {
+        if self.workspace_id() == DEFAULT_WORKSPACE {
+            self.notify("The default workspace can't be deleted.");
+        } else if !self.owns_workspace() {
+            self.notify("Read-only session. Reopen this workspace before deleting it.");
+        } else {
+            return true;
+        }
+        false
+    }
+
     pub fn delete_workspace(&mut self) {
         self.fields.menu = None;
-        if self.workspace_id() == DEFAULT_WORKSPACE {
-            return self.notify("The default workspace can't be deleted.");
+        if !self.can_delete_workspace() {
+            return;
         }
         if let Some(why) = self.switch_blocker() {
             return self.notify(why);
@@ -139,48 +449,39 @@ impl State {
 
     pub(super) fn confirm_workspace(&mut self) {
         match self.dialog {
-            Dialog::NewWorkspace => match storage::create_workspace(&self.input) {
-                Ok(info) => {
-                    self.dismiss();
-                    self.refresh_workspaces();
-                    self.switch_workspace(&info.id);
-                }
-                Err(e) => self.notify(&e),
-            },
+            Dialog::NewWorkspace => self.create_and_switch(self.input.clone(), false),
             Dialog::RenameWorkspace => {
-                match storage::rename_workspace(self.workspace_id(), &self.input) {
-                    Ok(_) => {
-                        self.dismiss();
-                        self.refresh_workspaces();
-                    }
-                    Err(e) => self.notify(&e),
-                }
+                self.schedule_workspace(Operation::Rename(self.input.clone()), false);
             }
             Dialog::DeleteWorkspace => {
                 self.dismiss();
-                let id = self.workspace_id().to_owned();
-                let name = self.workspace_name().to_owned();
-                let environments = self.ws.environments.clone();
-                if !self.switch_workspace(DEFAULT_WORKSPACE) {
-                    return;
-                }
-                match storage::remove_workspace(&id) {
-                    Ok(()) => {
-                        persistence::forget_secrets(&id, &environments);
-                        self.notify(&format!("Deleted {name}."));
-                    }
-                    Err(e) => self.notify(&e),
-                }
-                self.refresh_workspaces();
+                self.remove_current_workspace(false);
             }
             _ => (),
         }
+    }
+
+    pub(super) fn remove_current_workspace(&mut self, discard_secrets: bool) {
+        if !self.can_delete_workspace() {
+            return;
+        }
+        self.schedule_workspace(Operation::Delete, discard_secrets);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use model::Request;
+
+    fn finish(s: &mut super::State) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while s.workspace_job.is_some() {
+            assert!(std::time::Instant::now() < deadline);
+            if !s.poll_workspace() {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+    }
 
     fn opened(dir: &std::path::Path, name: &str) -> (storage::Store, model::Workspace) {
         let store = storage::Store::open_dir(dir).unwrap();
@@ -193,6 +494,179 @@ mod tests {
         ws.tabs = vec![request.id.clone()];
         ws.requests.push(request);
         (store, ws)
+    }
+
+    fn isolated_registry() -> bool {
+        // Isolate the process-wide data directory and active workspace from
+        // parallel tests. Only the child touches the registry.
+        const ROOT: &str = "AETHER_TEST_WORKSPACE_ROOT";
+        let Some(root) = std::env::var_os(ROOT) else {
+            let dir = tempfile::tempdir().unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg(std::thread::current().name().unwrap())
+                .env(ROOT, dir.path())
+                .env("RUNE_API_DATA_DIR", dir.path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return false;
+        };
+        assert_eq!(storage::data_dir().unwrap(), std::path::Path::new(&root));
+        true
+    }
+
+    #[test]
+    fn registry_contention_keeps_the_ui_available_and_the_previous_writer_on_failure() {
+        if !isolated_registry() {
+            return;
+        }
+        let mut s = super::super::tests::workspace();
+        let default = storage::DEFAULT_WORKSPACE;
+        s.replace_with(default, super::persistence::open(default).unwrap());
+        let mut rt = rune::Runtime::new(s, crate::view, (760., 540.), rune::Env::default());
+        rt.set_system_reduced_motion(true);
+        rt.frame(1. / 60.);
+        let lock = std::fs::OpenOptions::new()
+            .write(true)
+            .open(storage::data_dir().unwrap().join("workspaces.lock"))
+            .unwrap();
+        lock.lock().unwrap();
+        rt.update(|s, _| {
+            s.new_workspace();
+            s.input = "Sync".into();
+            s.confirm_workspace();
+            assert!(s.workspace_progress().is_some());
+            assert!(!s.can_quit());
+        });
+        rt.frame(1. / 60.);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("workspace-progress"))
+        );
+        lock.unlock().unwrap();
+        rt.update(|s, _| {
+            finish(s);
+            assert_eq!(s.workspace_name(), "Sync");
+            let id = s.workspace_id().to_owned();
+            assert_ne!(id, default);
+            s.rename_workspace();
+            s.input = "Renamed".into();
+            s.confirm_workspace();
+            finish(s);
+            assert_eq!(s.workspace_name(), "Renamed");
+            let (other_writer, _) = super::persistence::open(default).unwrap();
+            assert!(s.switch_workspace(default));
+            finish(s);
+            assert!(s.notice.contains("another instance"));
+            assert_eq!(s.workspace_id(), id);
+            assert!(s.owns_workspace());
+            assert!(super::persistence::open(&id).is_err());
+            drop(other_writer);
+            assert!(s.switch_workspace(default));
+            finish(s);
+            assert_eq!(s.workspace_id(), default);
+            assert!(super::persistence::open(&id).is_ok());
+            s.worker.take().unwrap().close();
+        });
+    }
+
+    #[test]
+    fn read_only_delete_requires_reopening_and_stale_selection_cannot_resurrect() {
+        if !isolated_registry() {
+            return;
+        }
+        let mut s = super::super::tests::workspace();
+        let id = storage::create_workspace("Shared").unwrap().id;
+        let dir = storage::workspace_dir(&id).unwrap();
+        let (mut owner, mut ws) = super::persistence::open(&id).unwrap();
+        ws.requests.push(Request {
+            name: "Stored".into(),
+            ..Default::default()
+        });
+        owner.save(&ws).unwrap();
+        s.refresh_workspaces();
+        s.adopt(&id, super::persistence::open(&id));
+        assert!(!s.owns_workspace());
+        drop(owner);
+
+        #[cfg(not(windows))]
+        let mut s = {
+            s.updater.restart = Some(dir.join("missing-restart-target"));
+            let mut rt = rune::Runtime::new(s, crate::view, (760., 540.), rune::Env::default());
+            rt.update(|s, tx| s.restart_to_update(tx));
+            assert!(rt.state.notice.contains("Cannot restart"));
+            assert!(!rt.state.owns_workspace());
+            std::mem::take(&mut rt.state)
+        };
+
+        s.delete_workspace();
+        assert_eq!(s.dialog, super::Dialog::None);
+        assert!(s.notice.contains("Read-only"));
+        s.dialog = super::Dialog::DeleteWorkspace;
+        s.notice.clear();
+        s.confirm_workspace();
+        assert!(s.notice.contains("Read-only"));
+        assert_eq!(s.workspace_id(), id);
+        s.environments();
+        s.envs[s.env_index].variables.push(model::Variable {
+            id: model::id(),
+            name: "session_token".into(),
+            value: "synthetic".into(),
+            secret: true,
+        });
+        s.commit_environments();
+        assert!(!s.switch_workspace(&id));
+        assert_eq!(
+            s.dialog,
+            super::Dialog::UnsavedSecrets(super::Leave::Switch)
+        );
+        assert_eq!(s.ws.vars()["session_token"], "synthetic");
+        assert!(!s.owns_workspace());
+        s.dismiss();
+        assert!(s.switch_to(&id, true));
+        finish(&mut s);
+        assert!(s.owns_workspace());
+        assert_eq!(s.ws.requests[0].name, "Stored");
+
+        let stale = s.workspaces.clone();
+        let other = storage::create_workspace("Other").unwrap();
+        storage::set_last_workspace(&other.id).unwrap();
+        s.delete_workspace();
+        assert_eq!(s.dialog, super::Dialog::DeleteWorkspace);
+        s.confirm_workspace();
+        finish(&mut s);
+        assert_eq!(s.workspace_id(), storage::DEFAULT_WORKSPACE);
+        assert!(!dir.exists());
+        assert_eq!(
+            storage::Registry::load().unwrap().last,
+            storage::DEFAULT_WORKSPACE
+        );
+
+        s.workspaces = stale;
+        assert!(s.switch_workspace(&id));
+        finish(&mut s);
+        assert!(s.notice.contains("no longer exists"));
+        assert!(s.workspaces.iter().all(|w| w.id != id));
+        assert_eq!(s.workspace_id(), storage::DEFAULT_WORKSPACE);
+        assert!(!dir.exists());
+        s.worker.take().unwrap().close();
+    }
+
+    #[test]
+    fn blank_start_keeps_saved_requests_and_applies_workspace_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, mut ws) = opened(dir.path(), "First");
+        ws.preferences.restore_tabs = false;
+        ws.preferences.redirects = true;
+        let mut s = super::State::default();
+        s.adopt("one", Ok((store, ws)));
+        assert_eq!(s.tabs.len(), 1);
+        assert_eq!(s.tab().request.revision, 0);
+        assert!(s.tab().request.options.follow_redirects);
+        assert_eq!(s.ws.requests[0].name, "First");
+        assert!(!s.ws.requests[0].options.follow_redirects);
     }
 
     #[test]
@@ -284,6 +758,258 @@ mod tests {
         }
         s.worker.take().unwrap().close();
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[ignore = "run scripts/check-keyring.sh with a disposable D-Bus session and keyring"]
+    fn private_keyring_deletion_preserves_the_same_id_in_another_workspace() {
+        assert_eq!(
+            std::env::var("RUNE_ISOLATED_TEST_KEYRING").as_deref(),
+            Ok("1")
+        );
+        let mut s = super::super::tests::workspace();
+        let (workspace, opened) = storage::create_and_open_workspace("Disposable").unwrap();
+        s.replace_with(&workspace.id, opened);
+        let id = model::id();
+        let scoped = storage::secret_key(&workspace.id, &id);
+        let other = storage::secret_key(storage::DEFAULT_WORKSPACE, &id);
+        storage::set_secret(&other, "other-workspace").unwrap();
+        s.environments();
+        s.envs[0].variables.push(model::Variable {
+            id,
+            name: "token".into(),
+            value: "delete-only-this-entry".into(),
+            secret: true,
+        });
+        s.commit_environments();
+        assert!(s.flush());
+        assert_eq!(
+            storage::get_secret(&scoped).unwrap(),
+            "delete-only-this-entry"
+        );
+        s.delete_workspace();
+        s.confirm_workspace();
+        finish(&mut s);
+        assert_eq!(s.workspace_id(), storage::DEFAULT_WORKSPACE);
+        assert!(s.pending_removals.is_empty());
+        assert!(storage::get_secret(&scoped).is_err());
+        assert_eq!(storage::get_secret(&other).unwrap(), "other-workspace");
+        storage::delete_secret(&other).unwrap();
+        s.worker.take().unwrap().close();
+    }
+
+    #[test]
+    fn deletion_waits_for_keyring_cleanup_and_retries_only_failed_scoped_keys() {
+        use super::{Dialog, Leave, Operation, persistence};
+        use std::sync::mpsc;
+
+        if !isolated_registry() {
+            return;
+        }
+        let mut s = super::super::tests::workspace();
+        let (info, (store, mut snapshot)) =
+            storage::create_and_open_workspace("Disposable").unwrap();
+        let id = info.id;
+        snapshot.environments[0].variables = ["current", "retired"]
+            .map(|name| model::Variable {
+                id: name.into(),
+                name: name.into(),
+                value: "synthetic".into(),
+                secret: true,
+            })
+            .into();
+        s.adopt(&id, Ok((store, snapshot)));
+        s.worker = Some(persistence::Worker::start_with_writer(
+            s.store.take().unwrap(),
+            &id,
+            &s.ws,
+            |_| {},
+            |_, _| Err("locked".into()),
+        ));
+        s.environments();
+        s.envs[0].variables.pop();
+        s.commit_environments();
+        assert!(s.schedule_with_keyring(Operation::Delete, false, |_| panic!("premature removal")));
+        finish(&mut s);
+        assert_eq!(s.dialog, Dialog::UnsavedSecrets(Leave::Delete));
+        assert!(s.pending_removals.is_empty());
+        assert!(s.owns_workspace());
+        s.dismiss();
+        let (tx, rx) = mpsc::channel();
+        assert!(
+            s.schedule_with_keyring(Operation::Delete, true, move |key| {
+                tx.send(key.to_owned()).unwrap();
+                if key.ends_with("/retired") {
+                    Err("locked".into())
+                } else {
+                    Ok(())
+                }
+            })
+        );
+        assert!(!s.can_quit());
+        finish(&mut s);
+        assert_eq!(
+            rx.into_iter().collect::<Vec<_>>(),
+            [format!("{id}/current"), format!("{id}/retired")]
+        );
+        assert_eq!(s.workspace_id(), storage::DEFAULT_WORKSPACE);
+        assert_eq!(s.dialog, Dialog::CredentialCleanup);
+        assert!(!s.notice.starts_with("Deleted"));
+        s.dismiss();
+        assert!(!s.can_quit());
+        assert_eq!(s.dialog, Dialog::CredentialCleanup);
+        assert!(!s.switch_workspace("other"));
+        let (tx, rx) = mpsc::channel();
+        assert!(
+            s.schedule_with_keyring(Operation::RetryCleanup, false, move |key| {
+                tx.send(key.to_owned()).unwrap();
+                Ok(())
+            })
+        );
+        finish(&mut s);
+        assert_eq!(
+            rx.into_iter().collect::<Vec<_>>(),
+            [format!("{id}/retired")]
+        );
+        assert!(s.pending_removals.is_empty());
+        assert!(s.can_quit());
+        s.worker.take().unwrap().close();
+    }
+
+    #[test]
+    fn failed_deletion_preserves_writer_and_never_clears_credentials() {
+        if !isolated_registry() {
+            return;
+        }
+        let mut s = super::super::tests::workspace();
+        let (info, opened) = storage::create_and_open_workspace("Writable").unwrap();
+        s.replace_with(&info.id, opened);
+        s.ws.environments[0].variables.push(model::Variable {
+            id: "existing".into(),
+            name: "token".into(),
+            value: "synthetic".into(),
+            secret: true,
+        });
+        let registry = storage::data_dir().unwrap().join("workspaces.json");
+        let backup = registry.with_extension("backup");
+        std::fs::rename(&registry, &backup).unwrap();
+        std::fs::create_dir(&registry).unwrap();
+        assert!(
+            s.schedule_with_keyring(super::Operation::Delete, false, |_| panic!(
+                "unexpected removal"
+            ))
+        );
+        finish(&mut s);
+        std::fs::remove_dir(&registry).unwrap();
+        std::fs::rename(&backup, &registry).unwrap();
+        assert!(s.notice.contains("Cannot save workspaces"), "{}", s.notice);
+        assert_eq!(s.workspace_id(), info.id);
+        assert!(s.owns_workspace());
+        assert!(s.pending_removals.is_empty());
+        assert!(super::persistence::open(&info.id).is_err());
+        s.worker.take().unwrap().close();
+    }
+
+    #[test]
+    fn failed_keyring_write_blocks_switch_and_quit_until_retried_or_discarded() {
+        use super::super::{Dialog, Leave};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        if !isolated_registry() {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let mut s = super::super::tests::workspace();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let writes = attempts.clone();
+        let store = storage::Store::open_dir(root.path()).unwrap();
+        s.worker = Some(crate::persistence::Worker::start_with_writer(
+            store,
+            "test",
+            &s.ws,
+            |_| {},
+            move |_, value| {
+                assert_eq!(value, Some("synthetic-session-value"));
+                if writes.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Err("keyring locked".into())
+                } else {
+                    Ok(())
+                }
+            },
+        ));
+        s.environments();
+        s.envs[s.env_index].variables.push(model::Variable {
+            id: model::id(),
+            name: "token".into(),
+            value: "synthetic-session-value".into(),
+            secret: true,
+        });
+        s.commit_environments();
+        assert!(s.switch_workspace("other"));
+        finish(&mut s);
+        assert_eq!(s.dialog, Dialog::UnsavedSecrets(Leave::Switch));
+        assert_eq!(s.target, "other");
+        assert!(s.session_only);
+        assert_eq!(s.ws.vars()["token"], "synthetic-session-value");
+        s.dismiss();
+        s.persist();
+        assert!(!s.can_quit());
+        assert_eq!(s.dialog, Dialog::UnsavedSecrets(Leave::Quit));
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert!(s.flush_for(Leave::Quit, "", true));
+        #[cfg(unix)]
+        {
+            s.dismiss();
+            s.updater.restart = Some(root.path().join("missing-executable"));
+            s.restart(&mut rune::Tx::default(), true);
+            assert!(s.notice.contains("Cannot restart"));
+            assert!(!s.can_quit());
+            assert_eq!(s.dialog, Dialog::UnsavedSecrets(Leave::Quit));
+            // A file can exist and be executable yet still fail to launch.
+            use std::os::unix::fs::PermissionsExt;
+            let broken = root.path().join("new-version");
+            std::fs::write(&broken, "#!/nonexistent/aether-test-interpreter\n").unwrap();
+            std::fs::set_permissions(&broken, std::fs::Permissions::from_mode(0o700)).unwrap();
+            s.dismiss();
+            s.updater.restart = Some(broken);
+            s.restart_to_update(&mut rune::Tx::default());
+            assert_eq!(s.dialog, Dialog::UnsavedSecrets(Leave::Restart));
+            s.leave_without_secrets(&mut rune::Tx::default());
+            assert!(s.notice.contains("Cannot restart"));
+            assert!(s.owns_workspace());
+            assert_eq!(s.ws.vars()["token"], "synthetic-session-value");
+            assert!(!s.can_quit());
+            assert_eq!(s.dialog, Dialog::UnsavedSecrets(Leave::Quit));
+            // An invalid binary must not fall through to a shell interpreter.
+            let invalid = root.path().join("damaged-update");
+            std::fs::write(&invalid, "exit 54\n").unwrap();
+            std::fs::set_permissions(&invalid, std::fs::Permissions::from_mode(0o700)).unwrap();
+            s.dismiss();
+            s.updater.restart = Some(invalid);
+            s.restart(&mut rune::Tx::default(), true);
+            assert!(s.notice.contains("Cannot restart"));
+            assert_eq!(s.ws.vars()["token"], "synthetic-session-value");
+            assert!(!s.can_quit());
+            assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        }
+        // A failed switch after confirmation must not destroy the retry.
+        s.retry_secrets();
+        assert!(s.can_quit());
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        s.worker.take().unwrap().close();
+        let stored = storage::Store::open_dir(root.path())
+            .unwrap()
+            .load()
+            .unwrap();
+        assert!(
+            stored.environments[stored.selected].variables[0]
+                .value
+                .is_empty()
+        );
     }
 
     #[test]

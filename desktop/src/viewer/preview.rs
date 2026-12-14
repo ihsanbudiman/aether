@@ -1,8 +1,8 @@
 //! Pure preview, search and JSONPath logic for the response viewer.
 //!
 //! Nothing here knows about Rune elements. The UI in `viewer.rs` pages over
-//! the representations produced here, so a huge body only ever materialises
-//! one page of hex/Base64/lossy text at a time.
+//! the representations produced here. Generated previews keep only a page
+//! and the overlap needed for a search, even for huge bodies.
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use roxmltree::{Document, Error as XmlError, Node, ParsingOptions};
@@ -19,6 +19,10 @@ pub const PAGE_LINES: usize = 400;
 pub const MAX_MATCHES: usize = 100_000;
 /// Cap on JSONPath results kept (and therefore formatted) at once.
 pub const MAX_JSONPATH_MATCHES: usize = 1_000;
+// The densest ordinary response is an array like [0,0,...]. Allow a full
+// traversal plus a segment application per node, even at the preview limit.
+const MAX_JSONPATH_NODES: usize = transport::MAX_PREVIEW_BYTES / 2 + 1;
+const MAX_JSONPATH_VISITS: usize = 2 * MAX_JSONPATH_NODES;
 /// Largest XML body parsed for pretty/XPath preview (mirrors the
 /// transport's 1 MiB cap on pre-formatting JSON). Larger XML bodies are
 /// shown raw and the XPath filter reports the limit instead of parsing.
@@ -173,22 +177,11 @@ pub fn first_lines(source: &str, max: usize) -> &str {
     source
 }
 
-/// Every page start for `source`, in order. Page counts stay small (the
-/// body preview is capped by the transport) even for single-line JSON.
-pub fn page_starts(source: &str) -> Vec<usize> {
-    let mut starts = vec![0];
-    let mut start = 0;
-    while start < source.len() {
-        let end = source.floor_char_boundary((start + PAGE_BYTES).min(source.len()));
-        let page = first_lines(&source[start..end], PAGE_LINES);
-        let next = start + page.len();
-        if next <= start || next >= source.len() {
-            break;
-        }
-        starts.push(next);
-        start = next;
-    }
-    starts
+/// Use the same boundaries for rendering and search without building a
+/// page index proportional to the size of a completed event stream.
+pub fn text_page(source: &str, start: usize) -> &str {
+    let end = source.floor_char_boundary((start + PAGE_BYTES).min(source.len()));
+    first_lines(&source[start..end], PAGE_LINES)
 }
 
 pub fn align_down(value: usize, align: usize) -> usize {
@@ -278,24 +271,41 @@ pub fn base64_all(bytes: &[u8]) -> String {
     STANDARD.encode(bytes)
 }
 
-/// Lossy UTF-8 for one source slice of at most `max_bytes`, plus the source
-/// offset the slice ended at. The end (and the start, defensively) is moved
-/// to a UTF-8 boundary so a multi-byte character is never split across
-/// pages; consecutive pages concatenate to the lossy whole.
+/// Keep each UTF-8 sequence (including a malformed sequence replaced by
+/// a single U+FFFD) on one page. Stray continuation bytes are data too.
 pub fn lossy_range(bytes: &[u8], start: usize, max_bytes: usize) -> (String, usize) {
-    let mut from = start.min(bytes.len());
-    while from < bytes.len() && is_continuation(bytes[from]) {
-        from += 1;
+    let from = start.min(bytes.len());
+    let mut to = from.saturating_add(max_bytes).min(bytes.len());
+    if to < bytes.len() && (0x80..0xc0).contains(&bytes[to]) {
+        // Only the last three bytes could start a sequence crossing the cut.
+        for lead in (from.max(to.saturating_sub(3))..to).rev() {
+            if (0x80..0xc0).contains(&bytes[lead]) {
+                continue;
+            }
+            let tail = &bytes[lead..(lead + 4).min(bytes.len())];
+            let chunk = tail.utf8_chunks().next().unwrap();
+            let width = chunk
+                .valid()
+                .chars()
+                .next()
+                .map_or(chunk.invalid().len(), char::len_utf8);
+            if lead + width > to {
+                to = if lead > from { lead } else { lead + width };
+            }
+            break;
+        }
     }
-    let mut to = (from + max_bytes).min(bytes.len());
-    while to > from && to < bytes.len() && is_continuation(bytes[to]) {
-        to -= 1;
+    let mut lines = 0;
+    for (i, &byte) in bytes[from..to].iter().enumerate() {
+        if byte == b'\n' {
+            lines += 1;
+            if lines == PAGE_LINES {
+                to = from + i + 1;
+                break;
+            }
+        }
     }
     (String::from_utf8_lossy(&bytes[from..to]).into_owned(), to)
-}
-
-fn is_continuation(b: u8) -> bool {
-    (0x80..0xc0).contains(&b)
 }
 
 pub fn lossy_all(bytes: &[u8]) -> String {
@@ -310,150 +320,227 @@ pub fn lossy_all(bytes: &[u8]) -> String {
 // ---------------------------------------------------------------------------
 
 pub fn contains_case(haystack: &str, needle: &str, case_sensitive: bool) -> bool {
-    needle.is_empty() || !find_matches(haystack, needle, case_sensitive).0.is_empty()
+    needle.is_empty()
+        || if case_sensitive {
+            haystack.contains(needle)
+        } else {
+            haystack
+                .as_bytes()
+                .windows(needle.len())
+                .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+        }
 }
 
 /// Byte offsets of every non-overlapping match, capped at
 /// [`MAX_MATCHES`]; the flag reports that at least one more match exists.
 pub fn find_matches(haystack: &str, needle: &str, case_sensitive: bool) -> (Vec<usize>, bool) {
-    find_matches_bytes(haystack.as_bytes(), needle.as_bytes(), case_sensitive)
-}
-
-fn find_matches_bytes(haystack: &[u8], needle: &[u8], case_sensitive: bool) -> (Vec<usize>, bool) {
     let mut out = Vec::new();
     if needle.is_empty() || needle.len() > haystack.len() {
         return (out, false);
     }
-    let mut pos = 0;
-    while pos + needle.len() <= haystack.len() {
-        let mut found = None;
-        for i in pos..=haystack.len() - needle.len() {
-            let window = &haystack[i..i + needle.len()];
-            let equal = if case_sensitive {
-                window == needle
-            } else {
-                window.eq_ignore_ascii_case(needle)
-            };
-            if equal {
-                found = Some(i);
-                break;
+    // Use the standard substring search even for long, repetitive queries.
+    // ASCII folding preserves offsets. Overlap chunks just enough to see a
+    // match spanning the cut without duplicating a non-overlapping hit.
+    let folded;
+    let mut scratch = String::new();
+    let needle = if case_sensitive {
+        needle
+    } else {
+        folded = needle.to_ascii_lowercase();
+        &folded
+    };
+    let mut start = 0;
+    while start + needle.len() <= haystack.len() {
+        let end = if case_sensitive {
+            haystack.len()
+        } else {
+            haystack.ceil_char_boundary(start + PAGE_BYTES.max(needle.len()) + needle.len() - 1)
+        };
+        let mut chunk = &haystack[start..end];
+        if !case_sensitive {
+            scratch.clear();
+            scratch.push_str(chunk);
+            scratch.make_ascii_lowercase();
+            chunk = &scratch;
+        }
+        for (offset, _) in chunk.match_indices(needle) {
+            if out.len() == MAX_MATCHES {
+                return (out, true);
             }
+            out.push(start + offset);
         }
-        let Some(i) = found else { break };
-        if out.len() == MAX_MATCHES {
-            return (out, true);
+        if end == haystack.len() {
+            break;
         }
-        out.push(i);
-        pos = i + needle.len();
+        start = haystack.ceil_char_boundary(end + 1 - needle.len());
+        if let Some(&last) = out.last() {
+            start = start.max(last + needle.len());
+        }
     }
     (out, false)
 }
 
-/// Page starts (one entry per match, duplicates allowed) for matches in a
-/// text display string, under the viewer's text paging.
+/// Source byte at which to open the page and UTF-8 byte offset within
+/// the rendered page. Generated previews can have very different lengths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Hit {
+    pub page: usize,
+    pub offset: usize,
+}
+
 pub fn find_text_page_starts(
     display: &str,
     needle: &str,
     case_sensitive: bool,
-) -> (Vec<usize>, bool) {
+) -> (Vec<Hit>, bool) {
     let (offsets, truncated) = find_matches(display, needle, case_sensitive);
-    if offsets.is_empty() {
-        return (Vec::new(), truncated);
-    }
-    let starts = page_starts(display);
-    let mut out = Vec::with_capacity(offsets.len());
-    let mut page = 0;
-    for offset in offsets {
-        while page + 1 < starts.len() && starts[page + 1] <= offset {
-            page += 1;
-        }
-        out.push(starts[page]);
-    }
-    (out, truncated)
+    let mut start = 0;
+    let mut end = 0;
+    let hits = offsets
+        .into_iter()
+        .map(|offset| {
+            while offset >= end {
+                start = end;
+                end += text_page(display, start).len();
+            }
+            // Start a page at a straddling match so it is visible in full
+            // whenever the query itself fits on a page.
+            let page = if offset + needle.len() <= end {
+                start
+            } else {
+                offset
+            };
+            Hit {
+                page,
+                offset: offset - page,
+            }
+        })
+        .collect();
+    (hits, truncated)
 }
 
-/// Page starts for matches in the hex dump of `bytes`. Searching line by
-/// line means a query can match hex digits, offsets or the ASCII gutter,
-/// but cannot span lines — the same constraint the other generated views
-/// have, and the useful one for inspecting bytes.
-pub fn find_hex_page_starts(
+/// Hex and Base64 have fixed source page sizes. Search exactly the
+/// rendered lines, excluding the artificial breaks between them.
+fn find_encoded(
     bytes: &[u8],
     needle: &str,
     case_sensitive: bool,
-) -> (Vec<usize>, bool) {
+    page_size: usize,
+    render: fn(&[u8], usize, usize) -> String,
+) -> (Vec<Hit>, bool) {
     let mut out = Vec::new();
-    if needle.is_empty() {
+    if needle.is_empty() || needle.contains('\n') {
         return (out, false);
     }
-    let mut offset = 0;
-    while offset < bytes.len() {
-        let end = (offset + HEX_BYTES_PER_LINE).min(bytes.len());
-        let line = hex_line(&bytes[offset..end], offset);
-        let (hits, _) = find_matches(&line, needle, case_sensitive);
-        for _ in hits {
+    for page in (0..bytes.len()).step_by(page_size) {
+        let text = render(bytes, page, PAGE_LINES);
+        for offset in find_matches(&text, needle, case_sensitive).0 {
             if out.len() == MAX_MATCHES {
                 return (out, true);
             }
-            out.push(align_down(offset, HEX_PAGE_BYTES));
+            out.push(Hit { page, offset });
         }
-        offset = end;
     }
     (out, false)
 }
 
-/// Page starts for matches in the wrapped Base64 of `bytes`.
+pub fn find_hex_page_starts(bytes: &[u8], needle: &str, case_sensitive: bool) -> (Vec<Hit>, bool) {
+    find_encoded(bytes, needle, case_sensitive, HEX_PAGE_BYTES, hex_range)
+}
+
 pub fn find_base64_page_starts(
     bytes: &[u8],
     needle: &str,
     case_sensitive: bool,
-) -> (Vec<usize>, bool) {
-    let mut out = Vec::new();
-    if needle.is_empty() {
-        return (out, false);
-    }
-    let mut offset = 0;
-    while offset < bytes.len() {
-        let end = (offset + B64_BYTES_PER_LINE).min(bytes.len());
-        let line = STANDARD.encode(&bytes[offset..end]);
-        let (hits, _) = find_matches(&line, needle, case_sensitive);
-        for _ in hits {
-            if out.len() == MAX_MATCHES {
-                return (out, true);
-            }
-            out.push(align_down(offset, B64_PAGE_BYTES));
-        }
-        offset = end;
-    }
-    (out, false)
+) -> (Vec<Hit>, bool) {
+    find_encoded(bytes, needle, case_sensitive, B64_PAGE_BYTES, base64_range)
 }
 
-/// Page starts for matches in the lossy text of `bytes`, scanning the same
-/// slices [`lossy_range`] pages over.
+/// Carry the undecided suffix across cuts. Accumulate at least another
+/// needle's worth before rescanning it, even for queries many pages long.
+fn lossy_offsets(bytes: &[u8], needle: &str, case_sensitive: bool) -> (Vec<usize>, bool) {
+    let mut offsets = Vec::new();
+    if needle.is_empty() || needle.len() > bytes.len().saturating_mul(3) {
+        return (offsets, false);
+    }
+    let mut window = String::new();
+    let mut base = 0;
+    let mut source = 0;
+    while source < bytes.len() {
+        let (page, end) = lossy_range(bytes, source, PAGE_BYTES);
+        source = end;
+        window.push_str(&page);
+        if source < bytes.len() && window.len() < PAGE_BYTES.max(2 * needle.len()) {
+            continue;
+        }
+        let (hits, truncated) = find_matches(&window, needle, case_sensitive);
+        let mut resume = window.ceil_char_boundary((window.len() + 1).saturating_sub(needle.len()));
+        for offset in hits {
+            if offsets.len() == MAX_MATCHES {
+                return (offsets, true);
+            }
+            offsets.push(base + offset);
+            resume = resume.max(offset + needle.len());
+        }
+        if truncated {
+            return (offsets, true);
+        }
+        window.drain(..resume);
+        base += resume;
+    }
+    (offsets, false)
+}
+
+/// Translate a decoded character boundary back to the original bytes.
+/// Each invalid chunk contributes one replacement character.
+fn source_offset(bytes: &[u8], mut decoded: usize) -> usize {
+    let mut source = 0;
+    for chunk in bytes.utf8_chunks() {
+        let valid = chunk.valid().len();
+        if decoded <= valid {
+            return source + decoded;
+        }
+        decoded -= valid + char::REPLACEMENT_CHARACTER.len_utf8();
+        source += valid + chunk.invalid().len();
+    }
+    source
+}
+
 pub fn find_lossy_page_starts(
     bytes: &[u8],
     needle: &str,
     case_sensitive: bool,
-) -> (Vec<usize>, bool) {
-    let mut out = Vec::new();
-    if needle.is_empty() {
-        return (out, false);
-    }
-    let mut offset = 0;
-    while offset < bytes.len() {
-        let (chunk, end) = lossy_range(bytes, offset, PAGE_BYTES);
-        let (hits, _) = find_matches(&chunk, needle, case_sensitive);
-        for _ in hits {
-            if out.len() == MAX_MATCHES {
-                return (out, true);
+) -> (Vec<Hit>, bool) {
+    let (offsets, truncated) = lossy_offsets(bytes, needle, case_sensitive);
+    // Replay only through the last hit instead of indexing every page or
+    // retaining a source mapping for every decoded byte.
+    let mut page = 0;
+    let mut end = 0;
+    let mut base = 0;
+    let mut limit = 0;
+    let hits = offsets
+        .into_iter()
+        .map(|position| {
+            while position >= limit {
+                page = end;
+                base = limit;
+                let (text, next) = lossy_range(bytes, page, PAGE_BYTES);
+                end = next;
+                limit += text.len();
             }
-            out.push(offset);
-        }
-        if end <= offset {
-            break;
-        }
-        offset = end;
-    }
-    (out, false)
+            let offset = position - base;
+            if position + needle.len() <= limit {
+                Hit { page, offset }
+            } else {
+                // Non-overlapping matches cross each cut at most once.
+                Hit {
+                    page: page + source_offset(&bytes[page..end], offset),
+                    offset: 0,
+                }
+            }
+        })
+        .collect();
+    (hits, truncated)
 }
 
 // ---------------------------------------------------------------------------
@@ -1328,31 +1415,25 @@ enum Segment {
     Descend(Box<Segment>),
 }
 
-pub struct JsonPathMatches {
-    pub values: Vec<Value>,
+// Recursive descent can select overlapping subtrees. Borrow them through
+// formatting so a large nested object isn't cloned once for each ancestor.
+pub struct JsonPathMatches<'a> {
+    pub values: Vec<&'a Value>,
     pub truncated: bool,
 }
 
-pub fn eval_jsonpath_value(value: &Value, path: &str) -> Result<JsonPathMatches, String> {
+pub fn eval_jsonpath_value<'a>(
+    value: &'a Value,
+    path: &str,
+) -> Result<JsonPathMatches<'a>, String> {
     let segments = parse_jsonpath(path)?;
-    let mut current: Vec<&Value> = vec![value];
+    let mut current = vec![value];
+    // Bound repeated recursive descent as well as the final result count.
+    let mut remaining = MAX_JSONPATH_VISITS;
     for segment in &segments {
         let mut next = Vec::new();
-        match segment {
-            Segment::Descend(inner) => {
-                for node in &current {
-                    let mut descendants = Vec::new();
-                    collect_descendants(node, &mut descendants);
-                    for descendant in descendants {
-                        apply_segment(descendant, inner, &mut next);
-                    }
-                }
-            }
-            _ => {
-                for node in &current {
-                    apply_segment(node, segment, &mut next);
-                }
-            }
+        for node in current {
+            apply_segment(node, segment, &mut next, &mut remaining)?;
         }
         current = next;
         if current.is_empty() {
@@ -1360,42 +1441,50 @@ pub fn eval_jsonpath_value(value: &Value, path: &str) -> Result<JsonPathMatches,
         }
     }
     let truncated = current.len() > MAX_JSONPATH_MATCHES;
-    let values = current
-        .into_iter()
-        .take(MAX_JSONPATH_MATCHES)
-        .cloned()
-        .collect();
-    Ok(JsonPathMatches { values, truncated })
+    current.truncate(MAX_JSONPATH_MATCHES);
+    Ok(JsonPathMatches {
+        values: current,
+        truncated,
+    })
 }
 
-/// Pretty JSON for a match set: the value itself for a single match, an
-/// array of the matches otherwise.
-pub fn format_jsonpath_matches(values: &[Value]) -> String {
-    if values.len() == 1 {
-        serde_json::to_string_pretty(&values[0]).unwrap_or_default()
+/// Stop writing at the same limit used for ordinary pretty JSON. A partial
+/// JSON document would be misleading both on screen and on the clipboard.
+pub fn format_jsonpath_matches(values: &[&Value]) -> Option<String> {
+    struct Output(Vec<u8>);
+
+    impl std::io::Write for Output {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if bytes.len() > transport::MAX_PREVIEW_BYTES - self.0.len() {
+                return Err(std::io::ErrorKind::FileTooLarge.into());
+            }
+            self.0.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut out = Output(Vec::new());
+    if let [one] = values {
+        serde_json::to_writer_pretty(&mut out, one).ok()?;
     } else {
-        serde_json::to_string_pretty(values).unwrap_or_default()
+        serde_json::to_writer_pretty(&mut out, values).ok()?;
     }
+    String::from_utf8(out.0).ok()
 }
 
-fn collect_descendants<'a>(node: &'a Value, out: &mut Vec<&'a Value>) {
-    out.push(node);
-    match node {
-        Value::Array(items) => {
-            for item in items {
-                collect_descendants(item, out);
-            }
-        }
-        Value::Object(map) => {
-            for item in map.values() {
-                collect_descendants(item, out);
-            }
-        }
-        _ => {}
+fn apply_segment<'a>(
+    node: &'a Value,
+    segment: &Segment,
+    out: &mut Vec<&'a Value>,
+    remaining: &mut usize,
+) -> Result<(), String> {
+    if *remaining == 0 {
+        return Err("JSONPath exceeds the evaluation limit.".to_owned());
     }
-}
-
-fn apply_segment<'a>(node: &'a Value, segment: &Segment, out: &mut Vec<&'a Value>) {
+    *remaining -= 1;
     match segment {
         Segment::Child(key) => {
             if let Value::Object(map) = node
@@ -1423,10 +1512,27 @@ fn apply_segment<'a>(node: &'a Value, segment: &Segment, out: &mut Vec<&'a Value
             Value::Object(map) => out.extend(map.values()),
             _ => {}
         },
-        Segment::Descend(_) => {
-            // Handled by the caller, which expands descendants first.
+        Segment::Descend(inner) => {
+            apply_segment(node, inner, out, remaining)?;
+            match node {
+                Value::Array(items) => {
+                    for child in items {
+                        apply_segment(child, segment, out, remaining)?;
+                    }
+                }
+                Value::Object(map) => {
+                    for child in map.values() {
+                        apply_segment(child, segment, out, remaining)?;
+                    }
+                }
+                _ => {}
+            }
         }
     }
+    if out.len() > MAX_JSONPATH_NODES {
+        return Err("JSONPath exceeds the evaluation limit.".to_owned());
+    }
+    Ok(())
 }
 
 fn invalid(chars: &[char], pos: usize) -> String {
@@ -1683,12 +1789,116 @@ mod tests {
     }
 
     #[test]
+    fn malformed_utf8_paging_preserves_every_replacement_and_advances() {
+        let mut bytes = vec![0x80; PAGE_BYTES + 1];
+        bytes.extend_from_slice(b"\xe2\x82X\xe2\x82\xac\x80\xf0\x9f\x98\x81\xf0\x9f");
+        for max in [1, 2, 3, 5, PAGE_BYTES] {
+            let mut joined = String::new();
+            let mut start = 0;
+            while start < bytes.len() {
+                let (page, end) = lossy_range(&bytes, start, max);
+                assert!(end > start);
+                joined.push_str(&page);
+                start = end;
+            }
+            assert_eq!(joined, lossy_all(&bytes));
+        }
+        let text = "\n".repeat(PAGE_LINES) + "needle";
+        assert_eq!(
+            find_lossy_page_starts(text.as_bytes(), "needle", false).0,
+            [Hit {
+                page: PAGE_LINES,
+                offset: 0
+            }]
+        );
+    }
+
+    #[test]
+    fn lossy_search_maps_replacements_multibyte_text_and_line_cuts() {
+        let mut bytes = vec![0xff, 0xe2, 0x82];
+        bytes.resize(PAGE_BYTES - 3, b'x');
+        bytes.extend_from_slice("é".as_bytes());
+        bytes.push(0xff);
+        bytes.extend_from_slice("界fooÉ".as_bytes());
+        let (hits, truncated) = find_lossy_page_starts(&bytes, "é�界FOO", false);
+        assert!(!truncated);
+        assert_eq!(
+            hits,
+            [Hit {
+                page: PAGE_BYTES - 3,
+                offset: 0
+            }]
+        );
+        assert_eq!(lossy_range(&bytes, hits[0].page, PAGE_BYTES).0, "é�界fooÉ");
+        assert!(find_lossy_page_starts(&bytes, "é�界FOO", true).0.is_empty());
+
+        let text = "a\n".repeat(PAGE_LINES) + "界";
+        let (hits, _) = find_lossy_page_starts(text.as_bytes(), "a\n界", true);
+        assert_eq!(
+            hits,
+            [Hit {
+                page: PAGE_LINES * 2 - 2,
+                offset: 0
+            }]
+        );
+    }
+
+    #[test]
+    fn lossy_search_preserves_non_overlap_and_bounds_long_queries() {
+        let mut bytes = vec![b'a'; PAGE_BYTES * 7];
+        bytes.push(b'b');
+        for needle in [
+            "AAA".into(),
+            "A".repeat(PAGE_BYTES * 3) + "b",
+            "a".repeat(PAGE_BYTES * 2) + "c",
+        ] {
+            assert_eq!(
+                lossy_offsets(&bytes, &needle, false),
+                find_matches(std::str::from_utf8(&bytes).unwrap(), &needle, false)
+            );
+        }
+        let (hits, truncated) = find_lossy_page_starts(&bytes, "A", false);
+        assert_eq!(hits.len(), MAX_MATCHES);
+        assert!(truncated);
+        assert!(!find_lossy_page_starts(&bytes[..MAX_MATCHES], "a", true).1);
+    }
+
+    #[test]
+    fn folded_search_handles_overlaps_and_utf8_at_page_cuts() {
+        let text = "x".repeat(PAGE_BYTES - 2) + "éFOOfooFOO界foo";
+        for needle in ["éfoo", "foo", "foofoo", "FOO界", "界foo", "XéF", "x"] {
+            let expected: Vec<_> = text
+                .to_ascii_lowercase()
+                .match_indices(&needle.to_ascii_lowercase())
+                .map(|(i, _)| i)
+                .collect();
+            assert_eq!(find_matches(&text, needle, false).0, expected, "{needle}");
+        }
+        let display = "x".repeat(PAGE_BYTES - 2) + "Néedle";
+        let (pages, _) = find_text_page_starts(&display, "néedle", false);
+        assert_eq!(
+            pages,
+            [Hit {
+                page: PAGE_BYTES - 2,
+                offset: 0
+            }]
+        );
+        assert_eq!(text_page(&display, pages[0].page), "Néedle");
+        let long = "a".repeat(PAGE_BYTES * 3);
+        assert!(
+            find_matches(&long, &("A".repeat(PAGE_BYTES) + "b"), false)
+                .0
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn text_paging_chunks_by_bytes_and_lines() {
-        assert_eq!(page_starts("one\ntwo\n"), vec![0]);
+        assert_eq!(text_page("one\ntwo\n", 0), "one\ntwo\n");
         let many = "x\n".repeat(PAGE_LINES + 5);
-        assert_eq!(page_starts(&many), vec![0, PAGE_LINES * 2]);
+        assert_eq!(text_page(&many, 0).len(), PAGE_LINES * 2);
         let long_line = "a".repeat(PAGE_BYTES + 10);
-        assert_eq!(page_starts(&long_line), vec![0, PAGE_BYTES]);
+        assert_eq!(text_page(&long_line, 0).len(), PAGE_BYTES);
         assert_eq!(first_lines("a\nb\nc\n", 2), "a\nb\n");
         assert_eq!(align_down(6401, HEX_PAGE_BYTES), HEX_PAGE_BYTES);
     }
@@ -1721,19 +1931,41 @@ mod tests {
     fn search_maps_matches_to_the_page_that_shows_them() {
         let text = format!("{}needle-tail", "a".repeat(PAGE_BYTES + 20));
         let (pages, _) = find_text_page_starts(&text, "needle", true);
-        assert_eq!(pages, vec![PAGE_BYTES]);
+        assert_eq!(
+            pages,
+            [Hit {
+                page: PAGE_BYTES,
+                offset: 20
+            }]
+        );
 
         let mut bytes = b"hello".to_vec();
         bytes.resize(16, 0);
         bytes.extend_from_slice(b"hello");
         let (pages, _) = find_hex_page_starts(&bytes, "hello", false);
         assert_eq!(pages.len(), 2);
-        assert!(pages.iter().all(|p| *p == 0));
+        assert_eq!(
+            pages[0],
+            Hit {
+                page: 0,
+                offset: 61
+            }
+        );
+        assert_eq!(
+            pages[1],
+            Hit {
+                page: 0,
+                offset: 140
+            }
+        );
 
         let (pages, _) = find_base64_page_starts(b"foobarfoobar", "Zm9v", true);
-        assert_eq!(pages, vec![0, 0]);
+        assert_eq!(
+            pages,
+            [Hit { page: 0, offset: 0 }, Hit { page: 0, offset: 8 }]
+        );
         let (pages, _) = find_base64_page_starts(b"foobar", "zm9v", false);
-        assert_eq!(pages, vec![0]);
+        assert_eq!(pages, [Hit { page: 0, offset: 0 }]);
         assert!(
             find_base64_page_starts(b"foobar", "zm9v", true)
                 .0
@@ -1741,7 +1973,7 @@ mod tests {
         );
 
         let (pages, _) = find_lossy_page_starts("aé needle".as_bytes(), "NEEDLE", false);
-        assert_eq!(pages, vec![0]);
+        assert_eq!(pages, [Hit { page: 0, offset: 4 }]);
     }
 
     #[test]
@@ -1751,7 +1983,14 @@ mod tests {
             "weird-key": true,
             "nested": {"items": [{"id": 3}]}
         });
-        let run = |path: &str| eval_jsonpath_value(&doc, path).unwrap().values;
+        let run = |path: &str| {
+            eval_jsonpath_value(&doc, path)
+                .unwrap()
+                .values
+                .into_iter()
+                .cloned()
+                .collect::<Vec<_>>()
+        };
         assert_eq!(run("$"), vec![doc.clone()]);
         assert_eq!(run("$.weird-key"), vec![json!(true)]);
         assert_eq!(run("$.items[0].id"), vec![json!(1)]);
@@ -1770,7 +2009,7 @@ mod tests {
             eval_jsonpath_value(&doc2, " $ [ 'a\\'b' ] ")
                 .unwrap()
                 .values,
-            vec![json!(7)]
+            vec![&json!(7)]
         );
     }
 
@@ -1799,16 +2038,19 @@ mod tests {
     #[test]
     fn jsonpath_formats_single_and_multiple_matches() {
         assert_eq!(
-            format_jsonpath_matches(&[json!({"a": 1})]),
+            format_jsonpath_matches(&[&json!({"a": 1})]).unwrap(),
             "{\n  \"a\": 1\n}"
         );
         assert_eq!(
-            format_jsonpath_matches(&[json!(1), json!(2)]),
+            format_jsonpath_matches(&[&json!(1), &json!(2)]).unwrap(),
             "[\n  1,\n  2\n]"
         );
         let doc = json!({"items": [{"id": 1}, {"id": 2}]});
         let matches = eval_jsonpath_value(&doc, "$.items[*].id").unwrap();
-        assert_eq!(format_jsonpath_matches(&matches.values), "[\n  1,\n  2\n]");
+        assert_eq!(
+            format_jsonpath_matches(&matches.values).unwrap(),
+            "[\n  1,\n  2\n]"
+        );
     }
 
     const XML_DOC: &str = r#"<root><user id="1" status="on"><name>Ada</name></user><user id="2" status="off"><name>Bo</name></user><note>hi <b>there</b> you</note></root>"#;

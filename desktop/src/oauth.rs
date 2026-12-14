@@ -26,6 +26,10 @@ pub struct State {
 pub(crate) struct Session {
     #[serde(skip)]
     tab: u64,
+    // The keyring lookup, never a stored field or a reusable variable name,
+    // determines which credential this session belongs to.
+    #[serde(skip)]
+    id: String,
     environment: String,
     variable: String,
     form: Form,
@@ -50,9 +54,32 @@ pub(crate) fn decode(s: &mut App, id: &str, value: String) -> Option<String> {
     if !id.starts_with("oauth-") {
         return Some(value);
     }
-    let (session, access): (Session, String) = serde_json::from_str(&value).ok()?;
+    let (mut session, access): (Session, String) = serde_json::from_str(&value).ok()?;
+    session.id = id.into();
     s.oauth_accounts.insert(id.into(), session);
     Some(access)
+}
+impl Session {
+    fn matches(&self, s: &App) -> bool {
+        let env = &s.ws.environments[s.ws.selected];
+        self.tab == s.tab().id
+            && self.environment == env.name
+            && s.tab().request.auth == model::Auth::Bearer
+            && s.tab().request.auth_value == format!("{{{{{}}}}}", self.variable)
+            && env
+                .variables
+                .iter()
+                .any(|v| v.secret && v.id == self.id && v.name == self.variable)
+    }
+}
+pub(crate) fn invalidate_replaced_session(s: &mut App) {
+    if s.oauth
+        .saved
+        .as_ref()
+        .is_some_and(|saved| !saved.matches(s))
+    {
+        s.oauth.saved = None;
+    }
 }
 fn current_account(s: &App) -> Option<(&model::Variable, &Session)> {
     let req = &s.tab().request;
@@ -100,19 +127,11 @@ pub fn open(s: &mut App) {
         s.oauth.saved = Some(session);
         s.oauth.remember = true;
     }
-    if let Some(session) = &s.oauth.saved
-        && session.tab == s.tab().id
-        && session.environment == s.ws.environments[s.ws.selected].name
-        && s.tab().request.auth_value == format!("{{{{{}}}}}", session.variable)
-        && s.ws.environments[s.ws.selected]
-            .variables
-            .iter()
-            .any(|v| v.name == session.variable && v.secret)
-    {
+    invalidate_replaced_session(s);
+    if let Some(session) = &s.oauth.saved {
         s.oauth.form = session.form.clone();
         s.oauth.variable = session.variable.clone();
     } else {
-        s.oauth.saved = None;
         s.oauth.variable = "oauth_token".into();
     }
 }
@@ -140,7 +159,7 @@ fn begin(s: &mut App, refresh: bool) -> Result<(), String> {
             .oauth
             .saved
             .as_ref()
-            .filter(|saved| saved.form == *form)
+            .filter(|saved| saved.form == *form && saved.matches(s))
             .ok_or("Reauthorize after changing client settings.")?;
         exchange(s, None, Some(saved.refresh.clone()))
     } else {
@@ -251,8 +270,15 @@ fn apply(s: &mut App) -> Result<(), String> {
     if form.grant == Grant::Refresh {
         form.manual_refresh = tokens.refresh.clone();
     }
+    let remember = s.oauth.remember && !tokens.refresh.is_empty();
+    let id = if remember {
+        format!("oauth-{}", model::id())
+    } else {
+        model::id()
+    };
     let session = Session {
         tab: s.tab().id,
+        id: id.clone(),
         environment: env.name.clone(),
         variable: name.clone(),
         form,
@@ -262,13 +288,9 @@ fn apply(s: &mut App) -> Result<(), String> {
     };
     s.envs = s.ws.environments.clone();
     s.env_index = s.ws.selected;
-    let id = if s.oauth.remember && !session.refresh.is_empty() {
-        let id = format!("oauth-{}", model::id());
+    if remember {
         s.oauth_accounts.insert(id.clone(), session.clone());
-        id
-    } else {
-        model::id()
-    };
+    }
     let variables = &mut s.envs[s.env_index].variables;
     if let Some(old) = variables.iter_mut().find(|v| v.name == name) {
         old.id = id;

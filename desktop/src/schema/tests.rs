@@ -116,3 +116,21 @@ fn explicit_introspection_skips_scripts_and_rejects_changed_context() {
         }
     }
 }
+
+#[test]
+fn completion_tracks_directives_and_the_current_operation() {
+    let mut schema = parse(DATA).unwrap();
+    schema.mutation = "Write".into();
+    assert_eq!(
+        context(&schema, "query Read { list: users @include(if: $show) { e"),
+        Some("User")
+    );
+    assert_eq!(
+        context(&schema, "# update\nmutation Save { change"),
+        Some("Write")
+    );
+    assert_eq!(
+        context(&schema, "mutation Save { change } query Read { us"),
+        Some("Root")
+    );
+}

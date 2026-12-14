@@ -138,7 +138,7 @@ pub(crate) fn ensure(s: &mut App, binding: Binding, waiter: Waiter) {
         && s.oauth
             .saved
             .as_ref()
-            .is_some_and(|saved| saved.refresh == session.refresh && saved.form == session.form)
+            .is_some_and(|saved| saved.id == binding.id)
     {
         return fail(s, waiter);
     }
@@ -211,7 +211,6 @@ pub(crate) fn tick(s: &mut App) -> bool {
 
 fn rotate(s: &mut App, id: &str, tokens: Tokens) -> Result<String, String> {
     let session = s.oauth_accounts.get_mut(id).ok_or(FAILED)?;
-    let old = session.clone();
     if !tokens.refresh.is_empty() {
         session.refresh = tokens.refresh;
         if session.form.grant == Grant::Refresh {
@@ -220,10 +219,7 @@ fn rotate(s: &mut App, id: &str, tokens: Tokens) -> Result<String, String> {
     }
     session.expires_at = tokens.expires_at;
     if let Some(saved) = &mut s.oauth.saved
-        && saved.refresh == old.refresh
-        && saved.form == old.form
-        && saved.environment == old.environment
-        && saved.variable == old.variable
+        && saved.id == id
     {
         saved.refresh.clone_from(&session.refresh);
         saved.expires_at = session.expires_at;

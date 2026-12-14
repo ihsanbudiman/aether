@@ -14,7 +14,7 @@ use model::{Body, Request, Workspace};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::io::Read;
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::mpsc;
@@ -135,16 +135,14 @@ fn main() -> ExitCode {
         }
         Ok(CliOutcome::Run(cli)) => match run_report(&cli) {
             Ok(report) => {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&report)
-                        .unwrap_or_else(|_| "{\"passed\":false}".to_string())
-                );
-                if report
-                    .get("passed")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
+                let mut out = BufWriter::new(std::io::stdout().lock());
+                if serde_json::to_writer_pretty(&mut out, &report).is_err()
+                    || writeln!(out).and_then(|()| out.flush()).is_err()
                 {
+                    print_error("could not write the JSON report");
+                    return ExitCode::from(2);
+                }
+                if report.passed {
                     ExitCode::SUCCESS
                 } else {
                     ExitCode::from(1)
@@ -412,36 +410,21 @@ fn read_text_limited(path: &Path, limit: u64, label: &str) -> Result<String, Str
 /// Parse a dataset file: a JSON array of objects whose scalar values become
 /// per-iteration variables. Error messages never echo row contents.
 fn parse_dataset(text: &str) -> Result<Vec<BTreeMap<String, String>>, String> {
+    let text = text.trim_start_matches('\u{feff}');
     if !text.trim_start().starts_with(['[', '{']) {
         return model::csv::dataset(text, MAX_INPUT_BYTES as usize, MAX_DATASET_ROWS, 256);
     }
-    let value: Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))
-        .map_err(|_| "dataset file is not valid JSON".to_string())?;
-    let Value::Array(rows) = value else {
-        return Err("dataset file must be a JSON array of objects".into());
-    };
+    let rows = model::dataset::json_rows(text, MAX_DATASET_ROWS, false)?;
     if rows.is_empty() {
         return Err("dataset file contains no rows".into());
     }
-    if rows.len() > MAX_DATASET_ROWS {
-        return Err("dataset file exceeds the maximum number of rows".into());
-    }
     let mut out = Vec::with_capacity(rows.len());
-    for (row_index, row) in rows.iter().enumerate() {
-        let Some(obj) = row.as_object() else {
-            return Err(format!("dataset row {row_index} must be a JSON object"));
-        };
+    for (index, row) in rows.into_iter().enumerate() {
+        let row_index = index + 1;
         let mut vars = BTreeMap::new();
-        for (key, value) in obj {
-            let name = key.trim();
-            if name.is_empty() || name.contains(['{', '}']) || name.chars().any(|c| c.is_control())
-            {
-                return Err(format!(
-                    "dataset row {row_index} has an invalid variable name"
-                ));
-            }
+        for (name, value) in row {
             let converted = match value {
-                Value::String(s) => s.clone(),
+                Value::String(s) => s,
                 Value::Number(n) => n.to_string(),
                 Value::Bool(b) => b.to_string(),
                 Value::Null => String::new(),
@@ -451,11 +434,36 @@ fn parse_dataset(text: &str) -> Result<Vec<BTreeMap<String, String>>, String> {
                     ));
                 }
             };
-            vars.insert(name.to_string(), converted);
+            vars.insert(name, converted);
         }
         out.push(vars);
     }
     Ok(out)
+}
+
+// The shared importer marks every file part disabled for interactive review.
+// Omit uploads already disabled in the source first, so preflight can distinguish
+// an active upload from one that the collection author intentionally skipped.
+fn omit_disabled_uploads(item: &mut Value) -> bool {
+    let mut changed = false;
+    if let Some(children) = item.get_mut("item").and_then(Value::as_array_mut) {
+        for child in children {
+            changed |= omit_disabled_uploads(child);
+        }
+    }
+    if let Some(parts) = item
+        .pointer_mut("/request/body/formdata")
+        .and_then(Value::as_array_mut)
+    {
+        let count = parts.len();
+        parts.retain(|part| {
+            let upload =
+                part["type"] == "file" || part.get("src").is_some() || part.get("file").is_some();
+            !upload || part["disabled"] != true
+        });
+        changed |= parts.len() != count;
+    }
+    changed
 }
 
 fn contains_event_key(value: &Value) -> bool {
@@ -536,13 +544,18 @@ fn preflight_error(request: &Request, vars: &BTreeMap<String, String>) -> Option
     if request.body_kind == Body::Binary {
         return Some("binary file uploads are not supported by rune-run".into());
     }
-    if request.parts.iter().any(|p| p.enabled && p.file) {
+    // Desktop import clears paths and disables file parts. Sending the remaining
+    // fields here could turn an intended upload into a different request.
+    if request.parts.iter().any(|p| p.file) {
         return Some("multipart file uploads are not supported by rune-run".into());
     }
     let missing = request.missing(vars);
     if !missing.is_empty() {
         let names: Vec<String> = missing
             .iter()
+            // A reference can contain an entire query assignment. Never
+            // include such text in reports, even for syntactically valid names.
+            .filter(|name| !name.contains('='))
             .map(|name| safe_text(name, 80))
             .filter(|name| !name.is_empty())
             .collect();
@@ -575,6 +588,31 @@ fn evaluate_assertions(cli: &Cli, status: Option<u16>, body: Option<&str>) -> Ve
     out
 }
 
+// Keep each result compact even at the 100,000 execution limit. Building a
+// JSON object per record would allocate every field name on every iteration.
+#[derive(serde::Serialize)]
+struct Execution {
+    iteration: u64,
+    sequence: u64,
+    name: String,
+    folder: String,
+    method: String,
+    status: Option<u16>,
+    elapsed_ms: u64,
+    bytes: usize,
+    passed: bool,
+    assertions: Vec<Value>,
+    error: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+struct Report {
+    passed: bool,
+    #[serde(flatten)]
+    metadata: Value,
+    results: Vec<Execution>,
+}
+
 /// Run one request once. Returns the report record and whether it passed.
 /// The record deliberately omits the URL, headers and both bodies.
 #[allow(clippy::too_many_arguments)]
@@ -586,7 +624,7 @@ fn execute_one(
     iteration: u64,
     sequence: u64,
     row: Option<&BTreeMap<String, String>>,
-) -> (Value, bool) {
+) -> Execution {
     // Collection (folder-details) variables first, dataset row on top.
     let mut vars = workspace.vars_for(&template.folder);
     if let Some(row) = row {
@@ -648,29 +686,28 @@ fn execute_one(
                 .unwrap_or(false)
         });
 
-    let record = json!({
-        "iteration": iteration,
-        "sequence": sequence,
-        "name": safe_label(&template.name),
-        "folder": safe_folder(&template.folder),
-        "method": safe_method(&template.method),
-        "status": status,
-        "elapsed_ms": elapsed_ms,
-        "bytes": response_bytes,
-        "passed": passed,
-        "assertions": assertions,
-        "error": error,
-    });
-    (record, passed)
+    Execution {
+        iteration,
+        sequence,
+        name: safe_label(&template.name),
+        folder: safe_folder(&template.folder),
+        method: safe_method(&template.method),
+        status,
+        elapsed_ms,
+        bytes: response_bytes,
+        passed,
+        assertions,
+        error,
+    }
 }
 
-fn run_report(cli: &Cli) -> Result<Value, String> {
+fn run_report(cli: &Cli) -> Result<Report, String> {
     let collection_text = read_text_limited(&cli.collection, MAX_INPUT_BYTES, "collection")?;
     let collection_text = collection_text.trim_start_matches('\u{feff}');
 
     // Only Postman Collection JSON is accepted here; in particular a bare
     // curl command is rejected instead of being run as a single request.
-    let parsed_json: Value = serde_json::from_str(collection_text)
+    let mut parsed_json: Value = serde_json::from_str(collection_text)
         .map_err(|_| "collection file is not valid Postman Collection JSON".to_string())?;
     let has_items = parsed_json
         .get("item")
@@ -681,10 +718,13 @@ fn run_report(cli: &Cli) -> Result<Value, String> {
         );
     }
     let scripts_present = contains_event_key(&parsed_json);
+    let filtered = omit_disabled_uploads(&mut parsed_json).then(|| parsed_json.to_string());
+    drop(parsed_json);
 
-    let preview = model::interchange::parse(collection_text).map_err(|_| {
-        "could not parse the collection file as Postman Collection JSON".to_string()
-    })?;
+    let preview = model::interchange::parse(filtered.as_deref().unwrap_or(collection_text))
+        .map_err(|_| {
+            "could not parse the collection file as Postman Collection JSON".to_string()
+        })?;
     if preview.requests.is_empty() {
         return Err("collection contains no requests to run".into());
     }
@@ -706,23 +746,21 @@ fn run_report(cli: &Cli) -> Result<Value, String> {
     let client =
         transport::Client::new().map_err(|_| "could not initialize the HTTP client".to_string())?;
 
-    let mut results: Vec<Value> = Vec::new();
+    let mut results = Vec::new();
     let mut sequence: u64 = 0;
     let mut passed_count: u64 = 0;
-    let mut stopped_early = false;
 
     'iterations: for iteration in 0..iterations {
         let row = dataset_row(&dataset, iteration);
         for template in &preview.requests {
-            let (record, passed) =
-                execute_one(&client, cli, &workspace, template, iteration, sequence, row);
+            let record = execute_one(&client, cli, &workspace, template, iteration, sequence, row);
             sequence += 1;
+            let passed = record.passed;
             if passed {
                 passed_count += 1;
             }
             results.push(record);
             if !passed && cli.bail {
-                stopped_early = true;
                 break 'iterations;
             }
         }
@@ -737,14 +775,13 @@ fn run_report(cli: &Cli) -> Result<Value, String> {
     };
     let version = env!("CARGO_PKG_VERSION");
 
-    Ok(json!({
+    let metadata = json!({
         "tool": "rune-run",
         "version": version,
-        "passed": failed_count == 0,
         "bail": cli.bail,
         "timeout_seconds": cli.timeout_secs,
         "iterations": iterations,
-        "stopped_early": stopped_early,
+        "stopped_early": executions < planned,
         "collection": { "requests": preview.requests.len() },
         "dataset": dataset_json,
         "expectations": {
@@ -757,8 +794,12 @@ fn run_report(cli: &Cli) -> Result<Value, String> {
             "passed": passed_count,
             "failed": failed_count,
         },
-        "results": results,
-    }))
+    });
+    Ok(Report {
+        passed: failed_count == 0,
+        metadata,
+        results,
+    })
 }
 
 // ------------------------------------------------------------------ text care
@@ -786,17 +827,12 @@ fn safe_folder(text: &str) -> String {
 }
 
 fn safe_method(text: &str) -> String {
-    let cleaned: String = text
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(20)
-        .collect::<String>()
-        .trim()
-        .to_string();
-    if cleaned.is_empty() {
-        "GET".into()
+    // Match the importer's length limit and the transport's method parser.
+    // An invalid label must never echo part of a URL, header or other input.
+    if text.len() <= 64 && reqwest::Method::from_bytes(text.as_bytes()).is_ok() {
+        text.to_owned()
     } else {
-        cleaned.to_ascii_uppercase()
+        "invalid".into()
     }
 }
 
@@ -932,6 +968,20 @@ mod tests {
     }
 
     #[test]
+    fn report_preserves_only_valid_bounded_method_tokens() {
+        let token = "MiXeD-v2".repeat(8);
+        assert_eq!(safe_method(&token), token);
+        for invalid in [
+            "",
+            "GET\r\nX-Key: private",
+            "http://private",
+            &"a".repeat(65),
+        ] {
+            assert_eq!(safe_method(invalid), "invalid");
+        }
+    }
+
+    #[test]
     fn dataset_rows_become_scalar_variables() {
         let rows =
             parse_dataset(r#"[{"name":"Ada","n":42,"ok":true,"empty":null,"ratio":1.5}]"#).unwrap();
@@ -954,6 +1004,9 @@ mod tests {
         assert!(parse_dataset("[]").is_err());
         assert!(parse_dataset(r#"[{"{{bad}}":"x"}]"#).is_err());
         assert!(parse_dataset("not json").is_err());
+        assert!(parse_dataset(r#"[{"id":"1"," id ":"2"}]"#).is_err());
+        assert!(parse_dataset(r#"[{"id":"1","id":"2"}]"#).is_err());
+        assert!(parse_dataset(r#"[{},[]]"#).unwrap_err().contains("row 2"));
     }
 
     #[test]
@@ -1161,7 +1214,7 @@ mod tests {
         );
         let row = Map::from([("token".to_string(), "test-token-value".to_string())]);
 
-        let (record, passed) = execute_one(
+        let record = execute_one(
             &client,
             &cli,
             &workspace,
@@ -1170,7 +1223,8 @@ mod tests {
             0,
             Some(&row),
         );
-        assert!(passed, "record: {record}");
+        assert!(record.passed);
+        let record = serde_json::to_value(record).unwrap();
         assert_eq!(record["status"], json!(200));
 
         let wire = rx

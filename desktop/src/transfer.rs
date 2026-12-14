@@ -6,8 +6,7 @@ use model::{
 use std::{
     collections::{BTreeMap, HashSet},
     io::{Read, Write},
-    os::unix::fs::OpenOptionsExt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Command,
 };
 
@@ -148,9 +147,7 @@ impl State {
             return self.notify("Fix GraphQL variables before exporting.");
         }
         self.show(Dialog::Export);
-        let mut r = self.tab().request.clone();
-        self.ws.resolve_auth(&mut r);
-        self.input = interchange::curl(&r);
+        self.input = interchange::curl_for_workspace(&self.ws, &self.tab().request);
         self.refresh_export();
     }
     pub fn export_collection(&mut self, path: &str) {
@@ -171,23 +168,31 @@ impl State {
         self.refresh_export();
     }
     pub fn refresh_export(&mut self) {
-        let mut ws = self.ws.clone();
+        use interchange::ExportScope;
         let draft = &self.tab().request;
-        let path = if self.target.is_empty() {
-            ws.requests = vec![draft.clone()];
-            ws.folders
-                .retain(|f| *f == draft.folder || draft.folder.starts_with(&format!("{f}/")));
-            ws.folder_details.retain(|f, _| ws.folders.contains(f));
-            ws.folder_auth.retain(|f, _| ws.folders.contains(f));
-            draft.folder.split('/').next().filter(|f| !f.is_empty())
+        let (scope, path) = if self.target.is_empty() {
+            (
+                ExportScope::Draft(draft),
+                draft.folder.split('/').next().filter(|f| !f.is_empty()),
+            )
         } else {
-            Some(self.target.as_str())
+            (
+                ExportScope::Folder(&self.target),
+                Some(self.target.as_str()),
+            )
         };
-        self.detail = if self.include_examples {
-            interchange::postman_with_examples(&ws, path, &crate::responses::export_examples(&ws))
+        if self.include_examples {
+            let ws = scope.snapshot(&self.ws);
+            let path = path.map(str::to_owned);
+            crate::responses::prepare_export(self, ws, path);
         } else {
-            interchange::postman_workspace(&ws, path)
-        };
+            self.detail = if self.target.is_empty() {
+                interchange::postman_workspace(&scope.snapshot(&self.ws), path)
+            } else {
+                interchange::postman_workspace(&self.ws, path)
+            };
+            self.responses.cancel_export();
+        }
     }
 }
 pub fn pick(s: &mut State, save: Option<&str>) -> Option<PathBuf> {
@@ -267,7 +272,20 @@ pub fn choose_import(s: &mut State) {
     s.fields.clear();
     s.parse_import();
 }
+pub(crate) fn create_export(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.create_new(true).write(true).open(path)
+}
+
 pub fn save_file(s: &mut State) {
+    if s.check && s.responses.exporting() {
+        return;
+    }
     let Some(path) = pick(
         s,
         Some(if s.dialog == Dialog::ExportEnvironment {
@@ -281,12 +299,7 @@ pub fn save_file(s: &mut State) {
         return;
     };
     let text = if s.check { &s.detail } else { &s.input };
-    let Ok(mut file) = std::fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(&path)
-    else {
+    let Ok(mut file) = create_export(&path) else {
         return s.notify("Choose an unused filename in a writable directory.");
     };
     if file
@@ -390,6 +403,34 @@ mod tests {
         assert!(!s.detail.contains("private sibling"));
         assert!(s.detail.contains("only this"));
     }
+    #[test]
+    fn exporting_one_draft_omits_variables_used_by_sibling_credentials() {
+        let mut s = State::default();
+        s.new_tab();
+        s.tab_mut().request.folder = "API/Users".into();
+        s.tab_mut().request.name = "Active draft".into();
+        s.ws.folders = ["API", "API/Users", "API/Admin"].map(str::to_owned).into();
+        s.ws.folder_details
+            .entry("API".into())
+            .or_default()
+            .variables = vec![
+            ("pin".into(), "private-marker".into()),
+            ("host".into(), "loopback.test".into()),
+        ];
+        s.ws.requests.push(model::Request {
+            name: "Private sibling".into(),
+            folder: "API/Admin".into(),
+            auth: model::Auth::Bearer,
+            auth_value: "{{pin}}".into(),
+            ..Default::default()
+        });
+        s.export_postman_request();
+        assert!(s.detail.contains("Active draft"));
+        assert!(s.detail.contains("loopback.test"));
+        assert!(!s.detail.contains("Private sibling"));
+        assert!(!s.detail.contains("private-marker"));
+    }
+
     #[test]
     fn import_does_not_merge_credentials_or_example_links() {
         let mut ws = Workspace::default();

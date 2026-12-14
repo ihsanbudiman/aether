@@ -8,8 +8,9 @@ mod registry;
 #[cfg_attr(target_os = "macos", path = "keychain.rs")]
 mod secrets;
 pub use registry::{
-    DEFAULT_WORKSPACE, Registry, WorkspaceInfo, create_workspace, remove_workspace,
-    rename_workspace, secret_key, set_last_workspace, workspace_dir, workspace_name,
+    DEFAULT_WORKSPACE, Registry, WorkspaceInfo, create_and_open_workspace, create_workspace,
+    remove_workspace, remove_workspace_after_close, rename_workspace, secret_key,
+    set_last_workspace, workspace_dir, workspace_name,
 };
 pub use secrets::{delete_secret, get_secret, set_secret};
 
@@ -41,8 +42,18 @@ pub struct Store {
     // One exclusive writer. A cleared key can never be reused by this session.
     retired: std::collections::HashSet<String>,
     db: Connection,
-    _writer_lock: File,
+    _writer_lock: WriterLock,
     directory: PathBuf,
+}
+
+// Drop after the database. A child process may briefly hold a duplicate of
+// the open file during startup, delaying a close-only unlock on Unix.
+struct WriterLock(File);
+
+impl Drop for WriterLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
 }
 
 pub fn data_dir() -> Result<PathBuf, String> {
@@ -54,6 +65,13 @@ pub fn data_dir() -> Result<PathBuf, String> {
     if let Some(dir) = path("RUNE_API_DATA_DIR") {
         return Ok(dir);
     }
+    #[cfg(windows)]
+    return path("LOCALAPPDATA")
+        .filter(|p| p.is_absolute())
+        .map(|dir| dir.join("rune-api"))
+        .ok_or_else(|| "Set RUNE_API_DATA_DIR or LOCALAPPDATA to save the workspace.".into());
+
+    #[cfg(not(windows))]
     path("XDG_DATA_HOME")
         .filter(|p| p.is_absolute())
         .or_else(|| path("HOME").map(|p| p.join(".local/share")))
@@ -65,10 +83,30 @@ fn db_error(error: rusqlite::Error) -> String {
     format!("Workspace database error: {error}")
 }
 
+fn create_private_dir(dir: &Path) -> Result<(), String> {
+    let mut dirs = DirBuilder::new();
+    dirs.recursive(true);
+    #[cfg(unix)]
+    dirs.mode(0o700);
+    dirs.create(dir)
+        .map_err(|e| format!("Cannot create workspace directory: {e}"))
+}
+
 impl Store {
     /// Open one workspace by its registry ID and take its writer lock.
     pub fn open(workspace: &str) -> Result<Self, String> {
-        Self::open_in(&workspace_dir(workspace)?)
+        Self::open_registered(&data_dir()?, workspace)
+    }
+
+    fn open_registered(root: &Path, id: &str) -> Result<Self, String> {
+        let dir = registry::dir_in(root, id)?;
+        // A stale menu must never recreate a deleted directory. Hand off
+        // from the registry lock to the writer lock before touching SQLite.
+        let lock = {
+            let (_registry_lock, _) = registry::lock_member(root, id)?;
+            Self::lock_in(&dir)?
+        };
+        Self::open_locked(&dir, lock)
     }
 
     /// Open a workspace directory directly, outside the data directory.
@@ -78,12 +116,11 @@ impl Store {
     }
 
     fn open_in(dir: &Path) -> Result<Self, String> {
-        let mut dirs = DirBuilder::new();
-        dirs.recursive(true);
-        #[cfg(unix)]
-        dirs.mode(0o700);
-        dirs.create(dir)
-            .map_err(|e| format!("Cannot create workspace directory: {e}"))?;
+        Self::open_locked(dir, Self::lock_in(dir)?)
+    }
+
+    fn lock_in(dir: &Path) -> Result<WriterLock, String> {
+        create_private_dir(dir)?;
 
         // SQLite serializes transactions, but two whole-workspace editors
         // could otherwise overwrite each other's changes between transactions.
@@ -101,6 +138,10 @@ impl Store {
             std::fs::TryLockError::Error(error) => format!("Cannot lock the workspace: {error}"),
         })?;
 
+        Ok(WriterLock(lock))
+    }
+
+    fn open_locked(dir: &Path, lock: WriterLock) -> Result<Self, String> {
         // The override may be an existing shared directory. Create the database
         // itself with private permissions before SQLite opens it.
         // macOS aliases /var and /tmp under /private. Expand only these system

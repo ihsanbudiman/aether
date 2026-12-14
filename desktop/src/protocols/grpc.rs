@@ -63,7 +63,7 @@ fn heading(app: &App, s: &State, narrow: bool) -> El {
         );
     }
     bar = bar.child(spacer());
-    bar = bar.child(secondary("Save", App::save).help("Save definition  Ctrl+S"));
+    bar = bar.child(secondary("Save", App::save).help(key_hint!("Save definition  ", "S")));
     if !narrow {
         bar = bar.child(divider());
     }
@@ -247,7 +247,7 @@ fn action(s: &State) -> El {
         name,
         submit,
     )
-    .help(format!("{name}  Ctrl+Enter"));
+    .help(format!("{name}  {}", key_hint!("Enter")));
     if s.ready {
         line(8.)
             .child(secondary("Cancel", cancel))
@@ -578,16 +578,10 @@ fn request(app: &App, s: &State, width: f32, editor_height: f32) -> El {
         )
 }
 
-fn visible(s: &State) -> impl Iterator<Item = &str> {
-    s.output.iter().filter_map(|entry| {
-        if s.output_view == Output::Events {
-            Some(entry.event.as_str())
-        } else if entry.kind == s.output_view {
-            Some(entry.text.as_str())
-        } else {
-            None
-        }
-    })
+fn visible(s: &State) -> impl Iterator<Item = (&str, bool)> {
+    s.output
+        .iter()
+        .filter_map(|entry| entry.text(s.output_view).map(|text| (text, entry.error)))
 }
 
 fn response(s: &State, width: f32) -> El {
@@ -601,7 +595,7 @@ fn response(s: &State, width: f32) -> El {
         (Output::Events, "Events"),
     ] {
         tabs = tabs.child(control(
-            tab(name, s.output_view == kind, None),
+            tab(name, s.output_view == kind, None).key(format!("grpc-result-{name}")),
             name,
             move |app| draft(app).output_view = kind,
         ));
@@ -639,7 +633,12 @@ fn response(s: &State, width: f32) -> El {
                     button("Copy", Some("copy")),
                     "Copy displayed data",
                     |app, tx| {
-                        tx.copy(visible(draft(app)).collect::<Vec<_>>().join("\n\n"));
+                        tx.copy(
+                            visible(draft(app))
+                                .map(|(text, _)| text)
+                                .collect::<Vec<_>>()
+                                .join("\n\n"),
+                        );
                     },
                 )
                 .key("grpc-copy"),
@@ -667,7 +666,7 @@ fn response(s: &State, width: f32) -> El {
             Output::Response if s.method.is_none() => {
                 "Select a method from the service definition."
             }
-            _ => "Choose Invoke or press Ctrl+Enter to send the message.",
+            _ => key_hint!("Choose Invoke or press ", "Enter", " to send the message."),
         };
         return result.child(
             col()
@@ -678,23 +677,13 @@ fn response(s: &State, width: f32) -> El {
                 .child(label(hint, 13., MUT).wrap_anywhere()),
         );
     }
-    let mut body = col()
+    let body = col()
         .key(format!("grpc-output-{}", s.output_view as u8))
         .grow(1.)
         .min_h(0.)
         .py(10.)
-        .gap(12.)
-        .scroll(Default::default());
-    for (index, text) in visible(s).enumerate() {
-        let error = s.invalid && index == 0 && s.output_view != Output::Metadata;
-        let mut item = mono(text, 13., if error { WARNING } else { SOFT })
-            .wrap_anywhere()
-            .selectable(true);
-        if !error && s.output_view == Output::Response && text.len() < 65536 {
-            item = item.color_spans_shared(syntax(text).into());
-        }
-        body = body.child(item);
-    }
+        .scroll(Default::default())
+        .child(output::rows(s, s.output_view));
     result.child(body)
 }
 
@@ -826,13 +815,13 @@ mod tests {
         s.record(Output::Events, "Sent".into());
         s.record(Output::Metadata, "Headers".into());
         s.record(Output::Response, "{}".into());
-        assert_eq!(visible(&s).collect::<Vec<_>>(), ["{}"]);
+        assert_eq!(visible(&s).collect::<Vec<_>>(), [("{}", false)]);
         s.output_view = Output::Metadata;
-        assert_eq!(visible(&s).collect::<Vec<_>>(), ["Headers"]);
+        assert_eq!(visible(&s).collect::<Vec<_>>(), [("Headers", false)]);
         s.output_view = Output::Events;
         assert_eq!(visible(&s).count(), 3);
         s.fail("Server unavailable".into());
-        assert_eq!(visible(&s).next(), Some("Server unavailable"));
+        assert_eq!(visible(&s).next(), Some(("Server unavailable", true)));
         set_endpoint(&mut s, "localhost:50051".into());
         assert!(s.output.is_empty() && !s.invalid);
     }

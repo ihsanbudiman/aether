@@ -45,6 +45,7 @@ pub enum Event {
     Error(String),
     Secret(String, String),
     SessionOnly,
+    SecretsSaved,
     AppearanceFailed,
 }
 
@@ -55,12 +56,19 @@ enum Job {
     Versions(u64, String),
     Checkpoint(String, Box<model::Request>),
     ChangedSecrets(BTreeSet<String>, BTreeMap<String, String>),
-    Flush(mpsc::Sender<Result<(), String>>),
+    RetrySecrets,
+    Flush(mpsc::Sender<Result<(), FlushError>>),
+}
+
+#[derive(Debug, PartialEq)]
+pub enum FlushError {
+    Save(String),
+    Secrets,
 }
 
 pub struct Worker {
     tx: mpsc::Sender<Job>,
-    thread: std::thread::JoinHandle<()>,
+    thread: std::thread::JoinHandle<BTreeSet<String>>,
 }
 
 impl Worker {
@@ -68,10 +76,23 @@ impl Worker {
     /// workspace that failed to load: a fallback UI with an empty workspace
     /// must not overwrite user data.
     pub fn start(
+        store: Store,
+        workspace: &str,
+        ws: &Workspace,
+        callback: impl Fn(Event) + Send + 'static,
+    ) -> Self {
+        Self::start_with_writer(store, workspace, ws, callback, |key, value| match value {
+            Some(value) => storage::set_secret(key, value),
+            None => storage::delete_secret(key),
+        })
+    }
+
+    pub(crate) fn start_with_writer(
         mut store: Store,
         workspace: &str,
         ws: &Workspace,
         callback: impl Fn(Event) + Send + 'static,
+        write_secret: impl Fn(&str, Option<&str>) -> Result<(), String> + Send + 'static,
     ) -> Self {
         let (tx, rx) = mpsc::channel();
         let ids: Vec<_> = secrets(&ws.environments)
@@ -99,8 +120,7 @@ impl Worker {
                 callback(Event::SessionOnly);
             }
             let mut result = Ok(());
-            let mut pending = BTreeSet::new();
-            let mut records = BTreeMap::new();
+            let mut pending = SecretEdits::default();
             for job in rx {
                 match job {
                     Job::Appearance(choice, initialize) => {
@@ -117,9 +137,11 @@ impl Worker {
                         callback(Event::ExampleDeleted(path, deleted));
                     }
                     Job::ChangedSecrets(ids, values) => {
-                        pending.extend(ids);
-                        records.extend(values);
+                        pending.ids.extend(ids);
+                        pending.records.extend(values);
+                        pending.attempt = true;
                     }
+                    Job::RetrySecrets => pending.attempt = !pending.ids.is_empty(),
                     Job::Checkpoint(tab, draft) => {
                         if !clears.contains(&tab)
                             && let Err(e) = store.checkpoint(&tab, &draft)
@@ -155,26 +177,29 @@ impl Worker {
                         }
                         // A failed DB transaction leaves keyring entries intact.
                         // A retry applies edits against the latest snapshot.
-                        if !pending.is_empty() {
-                            apply_secrets(
-                                &scope,
-                                &snapshot.environments,
-                                std::mem::take(&mut pending),
-                                &callback,
-                                std::mem::take(&mut records),
-                            );
+                        if pending.attempt {
+                            pending.apply(&scope, &snapshot.environments, &write_secret);
+                            if pending.ids.is_empty() {
+                                callback(Event::SecretsSaved);
+                            } else {
+                                callback(Event::SessionOnly);
+                            }
                         }
                     }
                     Job::Flush(reply) => {
-                        let status = if result.is_ok() && !pending.is_empty() {
-                            Err("Environment changes have not been saved yet.".into())
-                        } else {
-                            result.clone()
+                        let status = match &result {
+                            Err(e) => Err(FlushError::Save(e.clone())),
+                            Ok(()) if pending.attempt => Err(FlushError::Save(
+                                "Environment changes have not been saved yet.".into(),
+                            )),
+                            Ok(()) if !pending.ids.is_empty() => Err(FlushError::Secrets),
+                            Ok(()) => Ok(()),
                         };
                         let _ = reply.send(status);
                     }
                 }
             }
+            pending.ids
         });
         let worker = Self { tx, thread };
         if !ws.pending_purge.is_empty() {
@@ -186,8 +211,14 @@ impl Worker {
     /// Stop the writer after its queued jobs and release the workspace lock.
     /// Call flush() first to learn whether those jobs succeeded.
     pub fn close(self) {
+        self.close_with_pending_ids();
+    }
+
+    /// A failed replacement can leave a previous account in the keyring
+    /// after the environment no longer refers to it.
+    pub fn close_with_pending_ids(self) -> BTreeSet<String> {
         drop(self.tx);
-        let _ = self.thread.join();
+        self.thread.join().unwrap_or_default()
     }
 
     pub fn appearance(&self, choice: crate::appearance::Appearance, initialize: bool) -> bool {
@@ -242,10 +273,15 @@ impl Worker {
     }
 
     /// FIFO barrier. Retry after a failed save by queuing a corrected snapshot.
-    pub fn flush(&self) -> Result<(), String> {
+    pub fn flush(&self) -> Result<(), FlushError> {
+        let stopped = || FlushError::Save(STOPPED.into());
         let (reply, rx) = mpsc::channel();
-        self.tx.send(Job::Flush(reply)).map_err(|_| STOPPED)?;
-        rx.recv().map_err(|_| STOPPED)?
+        self.tx.send(Job::Flush(reply)).map_err(|_| stopped())?;
+        rx.recv().map_err(|_| stopped())?
+    }
+
+    pub fn retry_secrets(&self) {
+        let _ = self.tx.send(Job::RetrySecrets);
     }
 }
 
@@ -275,58 +311,58 @@ fn changes(before: &[Environment], after: &[Environment]) -> BTreeSet<String> {
     changed
 }
 
-/// Remove the keyring entries of a workspace that is being deleted.
-pub fn forget_secrets(workspace: &str, envs: &[Environment]) {
-    let keys: Vec<_> = secrets(envs)
+/// Capture only scoped identifiers before the workspace snapshot is replaced.
+pub fn secret_keys(workspace: &str, envs: &[Environment]) -> BTreeSet<String> {
+    secrets(envs)
         .into_keys()
         .map(|id| storage::secret_key(workspace, id))
-        .collect();
-    if keys.is_empty() {
-        return;
-    }
-    std::thread::spawn(move || {
-        for key in keys {
-            let _ = storage::delete_secret(&key);
-        }
-    });
+        .collect()
 }
 
-fn apply_secrets(
-    scope: &str,
-    envs: &[Environment],
+// Keep failed writes in memory until an explicit retry or another secret
+// edit. Ordinary history and tab saves must not reopen the keyring prompt.
+#[derive(Default)]
+struct SecretEdits {
     ids: BTreeSet<String>,
-    callback: &impl Fn(Event),
     records: BTreeMap<String, String>,
-) {
-    let current = secrets(envs);
-    let mut failures = false;
-    let mut removed = Vec::new();
-    for id in ids {
-        if let Some(value) = current.get(id.as_str()).filter(|v| !v.is_empty()) {
-            let value = if id.starts_with("oauth-") {
-                let Some(record) = records.get(&id) else {
-                    failures = true;
-                    continue;
-                };
-                record.as_str()
-            } else {
-                *value
+    attempt: bool,
+}
+
+impl SecretEdits {
+    fn apply(
+        &mut self,
+        scope: &str,
+        envs: &[Environment],
+        write: &impl Fn(&str, Option<&str>) -> Result<(), String>,
+    ) {
+        self.attempt = false;
+        let current = secrets(envs);
+        let mut removed = Vec::new();
+        for id in std::mem::take(&mut self.ids) {
+            let Some(&value) = current.get(id.as_str()).filter(|v| !v.is_empty()) else {
+                removed.push(id);
+                continue;
             };
-            failures |= storage::set_secret(&storage::secret_key(scope, &id), value).is_err();
+            let record = if id.starts_with("oauth-") {
+                self.records.get(&id).map(String::as_str)
+            } else {
+                Some(value)
+            };
+            if record.is_none_or(|v| write(&storage::secret_key(scope, &id), Some(v)).is_err()) {
+                self.ids.insert(id);
+            }
+        }
+        // Replacements must be durable before removing the previous entries.
+        if self.ids.is_empty() {
+            for id in removed {
+                if write(&storage::secret_key(scope, &id), None).is_err() {
+                    self.ids.insert(id);
+                }
+            }
         } else {
-            removed.push(id);
+            self.ids.extend(removed);
         }
-    }
-    // If a value was moved to a fresh ID, write the replacement first.
-    if !failures {
-        for id in removed {
-            failures |= storage::delete_secret(&storage::secret_key(scope, &id)).is_err();
-        }
-    }
-    if failures {
-        // Values remain in UI memory. A keyring failure never enables writing
-        // those values into SQLite, even on a later retry.
-        callback(Event::SessionOnly);
+        self.records.retain(|id, _| self.ids.contains(id));
     }
 }
 
@@ -348,6 +384,48 @@ mod tests {
                 })
                 .collect(),
         }]
+    }
+
+    #[test]
+    fn keyring_retries_keep_oauth_records_and_only_repeat_failed_edits() {
+        use std::cell::RefCell;
+        let current = env(&[("oauth-new", "access", true), ("other", "value", true)]);
+        let mut edits = SecretEdits {
+            ids: ["old", "oauth-new", "other"].map(String::from).into(),
+            records: BTreeMap::from([("oauth-new".into(), "encoded-record".into())]),
+            attempt: true,
+        };
+        let writes = RefCell::new(Vec::new());
+        edits.apply("test", &current, &|key, value| {
+            writes.borrow_mut().push(key.to_owned());
+            assert!(value.is_some(), "replacement must precede removal");
+            if key.ends_with("oauth-new") {
+                Err("unavailable".into())
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(writes.take(), ["test/oauth-new", "test/other"]);
+        assert!(!edits.attempt);
+        edits.apply("test", &current, &|key, value| {
+            writes.borrow_mut().push(key.to_owned());
+            if key.ends_with("old") {
+                assert!(value.is_none());
+                Err("locked".into())
+            } else {
+                assert_eq!(value, Some("encoded-record"));
+                Ok(())
+            }
+        });
+        assert_eq!(writes.take(), ["test/oauth-new", "test/old"]);
+        assert!(edits.records.is_empty());
+        assert_eq!(edits.ids, BTreeSet::from(["old".into()]));
+        edits.apply("test", &current, &|key, value| {
+            assert_eq!(key, "test/old");
+            assert!(value.is_none());
+            Ok(())
+        });
+        assert!(edits.ids.is_empty());
     }
 
     #[test]

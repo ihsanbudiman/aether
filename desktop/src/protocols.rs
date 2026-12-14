@@ -1,6 +1,7 @@
 //! Ephemeral protocol sessions. Closing a gRPC or WebSocket tab drops its worker.
 //! Only the editable template crosses the persistence boundary.
 pub mod grpc;
+mod output;
 use crate::{
     State as App,
     dialogs::{primary, secondary},
@@ -32,9 +33,12 @@ enum Output {
     Events,
 }
 struct Entry {
+    id: u64,
+    breaks: Vec<usize>,
     kind: Output,
-    text: String,
-    event: String,
+    error: bool,
+    text_start: usize,
+    event: Box<str>,
 }
 #[derive(Default)]
 pub struct State {
@@ -56,6 +60,7 @@ pub struct State {
     status: String,
     invalid: bool,
     output: VecDeque<Entry>,
+    sequence: u64,
     output_view: Output,
     filter: String,
     auth: FolderAuth,
@@ -170,15 +175,21 @@ impl State {
     }
     pub fn title(&self) -> String {
         if self.socket {
-            let host = self.endpoint.trim();
-            let host = host
-                .strip_prefix("wss://")
-                .or_else(|| host.strip_prefix("ws://"))
-                .unwrap_or(host);
-            return if host.is_empty() {
+            let endpoint = self
+                .endpoint
+                .trim()
+                .split(['?', '#'])
+                .next()
+                .unwrap_or_default();
+            let host = endpoint
+                .split_once("://")
+                .map_or(endpoint, |(_, rest)| rest);
+            let authority = host.split('/').next().unwrap_or_default();
+            let title = authority.rfind('@').map_or(host, |i| &host[i + 1..]);
+            return if title.is_empty() {
                 "WebSocket".into()
             } else {
-                host.to_owned()
+                title.to_owned()
             };
         }
         self.method()
@@ -189,19 +200,36 @@ impl State {
         self.inherit = false;
     }
     fn record(&mut self, kind: Output, text: String) {
-        while self.output.len() >= 80
-            || self.output.iter().map(|e| e.event.len()).sum::<usize>() > 256 * 1024
-        {
-            self.output.pop_back();
-        }
+        self.push_entry(kind, text, false);
+    }
+    fn push_entry(&mut self, kind: Output, text: String, error: bool) {
         let time = chrono::Local::now().format("%H:%M:%S%.3f");
-        let arrow = if kind == Output::Response && !self.invalid {
+        let arrow = if kind == Output::Response && !error {
             "↓  "
         } else {
             ""
         };
-        let event = format!("{time}  {arrow}{text}");
-        self.output.push_front(Entry { kind, text, event });
+        // Response and metadata views borrow the payload from the event log.
+        let event = format!("{time}  {arrow}{text}").into_boxed_str();
+        self.sequence += 1;
+        self.output.push_front(Entry {
+            id: self.sequence,
+            breaks: output::breaks(&text),
+            kind,
+            text_start: event.len() - text.len(),
+            event,
+            error,
+        });
+        let mut bytes = self.output.iter().map(|e| e.event.len()).sum::<usize>();
+        while self.output.len() > 1 && (self.output.len() > 80 || bytes > 256 * 1024) {
+            // Keep handshake/response headers and trailers across message bursts.
+            // Always retain the newest entry, even if metadata alone fills the budget.
+            let oldest = (1..self.output.len())
+                .rev()
+                .find(|&i| self.output[i].kind != Output::Metadata)
+                .unwrap_or(self.output.len() - 1);
+            bytes -= self.output.remove(oldest).unwrap().event.len();
+        }
     }
     // Keep templates for the event log. Expanded credentials stay in the worker.
     fn enqueue_preview(&mut self) {
@@ -219,7 +247,7 @@ impl State {
         self.status = "Error".into();
         self.invalid = true;
         self.output_view = Output::Response;
-        self.record(Output::Response, err);
+        self.push_entry(Output::Response, err, true);
     }
     fn stop(&mut self, status: &str) {
         self.elapsed = self.worker.take().map(|worker| worker.elapsed());
@@ -252,9 +280,26 @@ fn rebind(name: &str, mut methods: impl Iterator<Item = String>) -> Option<usize
 }
 
 pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    if !s.running() {
+        return false;
+    }
+    let changed = drain(s, |s| s.worker.as_mut().and_then(Session::poll));
+    if s.running() {
+        // Even a momentarily empty queue may be refilling after backpressure.
+        // Only return to the idle cadence after a poll with no work.
+        tx.wake_at(if changed { now } else { now + 0.045 });
+    }
+    changed
+}
+
+// Drain multiple worker queuefuls when possible, yielding to input and paint
+// even if the peer produces messages faster than we can consume them.
+const POLL_BATCH: usize = 128;
+fn drain(s: &mut State, mut next: impl FnMut(&mut State) -> Option<Event>) -> bool {
+    let start = std::time::Instant::now();
     let mut changed = false;
-    for _ in 0..16 {
-        let Some(event) = s.worker.as_mut().and_then(Session::poll) else {
+    for _ in 0..POLL_BATCH {
+        let Some(event) = next(s) else {
             break;
         };
         changed = true;
@@ -301,9 +346,9 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 break;
             }
         }
-    }
-    if s.worker.is_some() {
-        tx.wake_at(now + 0.045);
+        if start.elapsed() >= Duration::from_millis(2) {
+            break;
+        }
     }
     changed
 }
@@ -529,7 +574,7 @@ fn top(s: &App, state: &State) -> El {
         .h(38.)
         .child(icon("socket", 16., MUT))
         .child(bold("WebSocket", 13., INK))
-        .child(secondary("Save", App::save).help("Save definition  Ctrl+S"));
+        .child(secondary("Save", App::save).help(key_hint!("Save definition  ", "S")));
     let parent =
         s.ws.inherited_auth(context(s))
             .filter(|(_, auth)| matches!(auth.scheme, Auth::Bearer | Auth::Basic | Auth::Header));
@@ -735,7 +780,7 @@ fn panes(app: &App, s: &State) -> El {
                 .h(30.)
                 .child(label(
                     if s.ready {
-                        "Ctrl+Enter sends the message."
+                        key_hint!("", "Enter", " sends the message.")
                     } else {
                         "Connect to send messages."
                     },
@@ -750,7 +795,7 @@ fn panes(app: &App, s: &State) -> El {
         .h(30.)
         .child(bold("Events", 13., SOFT))
         .child(spacer());
-    let mut log = box_style().gap(7.);
+    let mut log = box_style().key("socket-events");
     if s.output.is_empty() {
         log = log.child(label(
             "Connection events and messages appear here.",
@@ -773,24 +818,13 @@ fn panes(app: &App, s: &State) -> El {
                             grpc::draft(s)
                                 .output
                                 .iter()
-                                .map(|e| e.event.as_str())
+                                .map(|e| e.event.as_ref())
                                 .collect::<Vec<_>>()
                                 .join("\n\n"),
                         )
                     }),
             );
-        for (i, event) in s.output.iter().enumerate() {
-            log = log.child(
-                mono(
-                    &event.event,
-                    12.,
-                    if i == 0 && s.invalid { WARNING } else { SOFT },
-                )
-                .key(format!("event-{i}"))
-                .wrap_anywhere()
-                .selectable(true),
-            );
-        }
+        log = log.child(output::rows(s, Output::Events));
     }
     row().gap(14.).grow(1.).min_h(0.).child(left).child(
         col()
@@ -822,6 +856,34 @@ pub fn socket_workspace(app: &App, s: &State) -> El {
 mod tests {
     use super::*;
     use crate::state::Dialog;
+
+    #[test]
+    fn socket_titles_omit_credentials_and_query_values() {
+        let mut s = State::new(true, 30);
+        s.endpoint = "wss://user:secret@localhost:8080/chat?token=private".into();
+        assert_eq!(s.title(), "localhost:8080/chat");
+    }
+
+    #[test]
+    fn event_budget_includes_the_newest_message_and_timestamps() {
+        let mut s = State::new(false, 30);
+        for _ in 0..4 {
+            s.record(Output::Response, "x".repeat(64 * 1024));
+        }
+        assert!(s.output.iter().map(|e| e.event.len()).sum::<usize>() <= 256 * 1024);
+        assert_eq!(s.output.len(), 3);
+    }
+
+    #[test]
+    fn incoming_messages_after_validation_errors_keep_their_direction() {
+        let mut s = State::new(true, 30);
+        s.fail("Invalid base64".into());
+        s.record(Output::Response, "Hello".into());
+        assert!(s.output[0].event.ends_with("↓  Hello"));
+        assert!(!s.output[0].error);
+        assert!(s.output[1].error);
+        assert!(!s.output[1].event.contains('↓'));
+    }
 
     #[test]
     fn rebind_uses_the_qualified_name_not_catalog_order() {

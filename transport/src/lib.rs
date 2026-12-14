@@ -6,6 +6,7 @@ use std::{
     error::Error,
     io::{self, Write},
     path::PathBuf,
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 
@@ -21,7 +22,9 @@ mod local;
 mod options;
 mod prepare;
 mod redirects;
+mod sse;
 mod timing;
+pub use sse::ServerEvent;
 pub use timing::{Connection, Hop};
 
 pub use local::MAX_UPLOAD_BYTES;
@@ -51,11 +54,22 @@ pub struct Response {
 }
 
 impl Response {
-    /// Decoded response bytes held in memory, capped at MAX_PREVIEW_BYTES.
+    /// Decoded response bytes. Only opt-in event streams can exceed MAX_PREVIEW_BYTES.
     /// For a truncated download only the file contains the complete response.
     pub fn body_bytes(&self) -> &[u8] {
         self.binary_body.as_deref().unwrap_or(self.raw.as_bytes())
     }
+}
+
+enum Capture {
+    Limited(usize),
+    Events(usize, Box<dyn FnMut(Vec<ServerEvent>) + Send>),
+}
+
+#[derive(Default)]
+struct Progress {
+    cancelled: CancellationToken,
+    streaming: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -64,6 +78,7 @@ pub struct Client {
     http: reqwest::Client,
     cookies: cookies::SessionCookies,
     recent: timing::Recent,
+    preview_limit: usize,
 }
 
 /// Cancelling stops the local operation. A server may have already accepted a write.
@@ -88,6 +103,7 @@ impl Client {
             http: options::base()?,
             cookies: Default::default(),
             recent: Default::default(),
+            preview_limit: MAX_PREVIEW_BYTES,
         })
     }
 
@@ -121,7 +137,36 @@ impl Client {
             vars,
             timeout_secs,
             None,
-            MAX_PREVIEW_BYTES,
+            Capture::Limited(MAX_PREVIEW_BYTES),
+            complete,
+        )
+    }
+
+    /// Limit desktop previews without changing downloads or live event streams.
+    pub fn with_preview_limit(&self, bytes: usize) -> Self {
+        Self {
+            preview_limit: bytes.clamp(1, MAX_PREVIEW_BYTES),
+            ..self.clone()
+        }
+    }
+
+    /// Desktop sends opt in to live SSE. Batches contain only complete messages;
+    /// an empty initial batch announces a declared stream. Other responses stay bounded.
+    pub fn send_with_events(
+        &self,
+        request: Request,
+        vars: BTreeMap<String, String>,
+        timeout_secs: u64,
+        path: Option<PathBuf>,
+        events: impl FnMut(Vec<ServerEvent>) + Send + 'static,
+        complete: impl FnOnce(Result<Response, String>) + Send + 'static,
+    ) -> Cancel {
+        self.execute(
+            request,
+            vars,
+            timeout_secs,
+            path,
+            Capture::Events(self.preview_limit, Box::new(events)),
             complete,
         )
     }
@@ -134,7 +179,14 @@ impl Client {
         timeout_secs: u64,
         complete: impl FnOnce(Result<Response, String>) + Send + 'static,
     ) -> Cancel {
-        self.execute(request, vars, timeout_secs, None, MAX_JSON_BYTES, complete)
+        self.execute(
+            request,
+            vars,
+            timeout_secs,
+            None,
+            Capture::Limited(MAX_JSON_BYTES),
+            complete,
+        )
     }
 
     /// Stream a decoded HTTP response to a new, private file. The result
@@ -152,7 +204,7 @@ impl Client {
             vars,
             timeout_secs,
             Some(path),
-            MAX_PREVIEW_BYTES,
+            Capture::Limited(MAX_PREVIEW_BYTES),
             complete,
         )
     }
@@ -163,11 +215,11 @@ impl Client {
         vars: BTreeMap<String, String>,
         timeout_secs: u64,
         path: Option<PathBuf>,
-        limit: usize,
+        capture: Capture,
         complete: impl FnOnce(Result<Response, String>) + Send + 'static,
     ) -> Cancel {
-        let token = CancellationToken::new();
-        let cancelled = token.clone();
+        let progress = Progress::default();
+        let token = progress.cancelled.clone();
         let http = self.http.clone();
         let jar = self.cookies.clone();
         let recent = self.recent.clone();
@@ -195,14 +247,29 @@ impl Client {
                 let started = Instant::now();
                 let (response, hops, final_start) =
                     redirects::execute(&http, request, &opts, &jar, &recent).await?;
-                read(response, started, download, hops, final_start, limit).await
+                read(
+                    response,
+                    started,
+                    download,
+                    hops,
+                    final_start,
+                    capture,
+                    &progress,
+                )
+                .await
+            };
+            // Keep the normal deadline until the server establishes an event stream.
+            let deadline = async {
+                tokio::time::sleep(Duration::from_secs(timeout_secs)).await;
+                if progress.streaming.load(Ordering::Relaxed) {
+                    std::future::pending::<()>().await;
+                }
             };
             let result = tokio::select! {
                 biased;
-                _ = cancelled.cancelled() => Err("Request cancelled.".into()),
-                result = tokio::time::timeout(Duration::from_secs(timeout_secs), operation) => {
-                    result.unwrap_or_else(|_| Err("Request timed out.".into()))
-                }
+                _ = progress.cancelled.cancelled() => Err("Request cancelled.".into()),
+                _ = deadline => Err("Request timed out.".into()),
+                result = operation => result,
             };
             complete(result);
         });
@@ -216,6 +283,13 @@ fn classify(error: reqwest::Error) -> String {
     if error.is_timeout() {
         return "Request timed out.".into();
     }
+    // In TLS 1.3 the peer's alert can arrive after reqwest considers the
+    // connection established. Check the chain before categorizing by phase.
+    for cause in std::iter::successors(error.source(), |&e| e.source()) {
+        if let Some(message) = tls_alert(&cause.to_string()) {
+            return message.into();
+        }
+    }
     if error.is_connect() {
         let mut source = error.source();
         while let Some(inner) = source {
@@ -228,18 +302,8 @@ fn classify(error: reqwest::Error) -> String {
                     _ => {}
                 }
             }
-            let message = inner.to_string().to_ascii_lowercase();
-            if message.contains("dns")
-                || message.contains("lookup address")
-                || message.contains("name resolution")
-            {
-                return "DNS lookup failed. Check the host name.".into();
-            }
-            if message.contains("certificate")
-                || message.contains("tls")
-                || message.contains("handshake")
-            {
-                return "TLS handshake failed. Check the server certificate.".into();
+            if let Some(message) = connection_message(&inner.to_string()) {
+                return message.into();
             }
             source = inner.source();
         }
@@ -251,13 +315,41 @@ fn classify(error: reqwest::Error) -> String {
     "HTTP transfer failed.".into()
 }
 
+fn tls_alert(cause: &str) -> Option<&'static str> {
+    match cause {
+        "received fatal alert: CertificateRequired" => Some(
+            "The server requires a client certificate. Configure a client identity for this request.",
+        ),
+        "received fatal alert: UnknownCA" => Some(
+            "The server rejected the certificate chain. Check the client identity and its issuing CA.",
+        ),
+        _ => None,
+    }
+}
+
+fn connection_message(cause: &str) -> Option<&'static str> {
+    let message = cause.to_ascii_lowercase();
+    // A certificate name mismatch can include a presented DnsName.
+    if message.contains("certificate") || message.contains("tls") || message.contains("handshake") {
+        Some("TLS handshake failed. Check the server certificate.")
+    } else if message.contains("dns")
+        || message.contains("lookup address")
+        || message.contains("name resolution")
+    {
+        Some("DNS lookup failed. Check the host name.")
+    } else {
+        None
+    }
+}
+
 async fn read(
     mut res: reqwest::Response,
     started: Instant,
     mut download: Option<Download>,
     mut hops: Vec<Hop>,
     final_start: Instant,
-    limit: usize,
+    capture: Capture,
+    progress: &Progress,
 ) -> Result<Response, String> {
     let headers_ms = started.elapsed().as_millis() as u64;
     let (last, followed) = hops.split_last_mut().expect("a response has a final hop");
@@ -275,36 +367,6 @@ async fn read(
             )
         })
         .collect();
-    let mut bytes = Vec::new();
-    let mut truncated = false;
-    let mut total = 0usize;
-    while let Some(part) = res.chunk().await.map_err(classify)? {
-        if !part.is_empty() && last.first_body.is_none() {
-            last.first_body = Some(final_start.elapsed());
-        }
-        if let Some(file) = &mut download {
-            total = total
-                .checked_add(part.len())
-                .ok_or("The download exceeds the supported file size.")?;
-            file.append(&part).await?;
-        }
-        let remaining = limit - bytes.len();
-        bytes.extend_from_slice(&part[..part.len().min(remaining)]);
-        if part.len() > remaining {
-            truncated = true;
-            if download.is_none() {
-                break;
-            }
-        }
-    }
-    last.body = Some(final_start.elapsed().saturating_sub(last.headers));
-    let size = if let Some(file) = download {
-        file.finish().await?;
-        total
-    } else {
-        bytes.len()
-    };
-    let elapsed_ms = started.elapsed().as_millis() as u64;
     let mime = res
         .headers()
         .get(header::CONTENT_TYPE)
@@ -315,6 +377,113 @@ async fn read(
         .unwrap_or_default()
         .trim()
         .to_ascii_lowercase();
+    let (limit, mut events) = match capture {
+        Capture::Limited(limit) => (limit, None),
+        Capture::Events(limit, emit) => (
+            limit,
+            sse::Decoder::new(&mime).map(|decoder| (decoder, emit)),
+        ),
+    };
+    if let Some((decoder, emit)) = &mut events
+        && decoder.active
+    {
+        progress.streaming.store(true, Ordering::Relaxed);
+        emit(Vec::new());
+    }
+    // Use the decoded length hint, not the wire length of a compressed body.
+    // A full preview need not wait for another chunk to prove truncation.
+    let exceeds_preview = res.content_length().is_some_and(|size| size > limit as u64);
+    // Permit one small block of field names and metadata after an incomplete
+    // plain-text record. An unconfirmed stream must not defeat preview limits.
+    let probe_end = limit.saturating_add(4096);
+    let mut bytes = Vec::new();
+    let mut truncated = false;
+    let mut total = 0usize;
+    let mut decoded_since_yield = 0;
+    loop {
+        // Compressed chunks can all be ready in one poll. Return control to
+        // the outer deadline and cancellation futures even on a busy stream.
+        if progress.cancelled.is_cancelled() {
+            return Err("Request cancelled.".into());
+        }
+        if decoded_since_yield >= 64 * 1024 {
+            tokio::task::yield_now().await;
+            decoded_since_yield = 0;
+        }
+        let Some(part) = res.chunk().await.map_err(classify)? else {
+            break;
+        };
+        decoded_since_yield += part.len();
+        if !part.is_empty() && last.first_body.is_none() {
+            last.first_body = Some(final_start.elapsed());
+        }
+        if let Some(file) = &mut download {
+            total = total
+                .checked_add(part.len())
+                .ok_or("The download exceeds the supported file size.")?;
+            file.append(&part).await?;
+        }
+        // Decode the entire chunk before deciding whether a plain-text response
+        // became a stream at the preview boundary.
+        let take = if events.is_some() {
+            part.len()
+        } else {
+            part.len().min(limit - bytes.len())
+        };
+        bytes
+            .try_reserve(take)
+            .map_err(|_| "Not enough memory for the response.")?;
+        bytes.extend_from_slice(&part[..take]);
+        if let Some((decoder, emit)) = &mut events {
+            let end = if decoder.active {
+                bytes.len()
+            } else {
+                bytes.len().min(probe_end)
+            };
+            let mut batch = decoder.feed(&bytes[..end], false);
+            if decoder.active {
+                if end < bytes.len() {
+                    batch.extend(decoder.feed(&bytes, false));
+                }
+                progress.streaming.store(true, Ordering::Relaxed);
+                if !batch.is_empty() {
+                    emit(batch);
+                }
+                continue;
+            }
+            if bytes.len() >= limit && bytes.len() < probe_end && decoder.candidate(&bytes) {
+                continue;
+            }
+        }
+        if take < part.len() || bytes.len() > limit || (bytes.len() == limit && exceeds_preview) {
+            bytes.truncate(limit);
+            truncated = true;
+            events = None;
+            if download.is_none() {
+                break;
+            }
+        }
+    }
+    if let Some((decoder, emit)) = &mut events {
+        let batch = decoder.feed(&bytes, true);
+        if !batch.is_empty() {
+            emit(batch);
+        } else if !decoder.active && bytes.len() > limit {
+            bytes.truncate(limit);
+            truncated = true;
+        }
+    }
+    if progress.cancelled.is_cancelled() {
+        return Err("Request cancelled.".into());
+    }
+    last.body = Some(final_start.elapsed().saturating_sub(last.headers));
+    let size = if let Some(file) = download {
+        file.finish().await?;
+        total
+    } else {
+        bytes.len()
+    };
+    let elapsed_ms = started.elapsed().as_millis() as u64;
     let binary_type = matches!(
         mime.as_str(),
         "application/octet-stream" | "application/pdf" | "application/zip"
@@ -360,7 +529,7 @@ async fn read(
 
 /// Even a small, deeply nested JSON array can produce a very large amount of
 /// indentation. Fall back to raw text before the formatted view exceeds the cap.
-fn pretty_json(raw: &str) -> Option<String> {
+pub fn pretty_json(raw: &str) -> Option<String> {
     struct Preview(Vec<u8>);
 
     impl Write for Preview {
@@ -381,4 +550,31 @@ fn pretty_json(raw: &str) -> Option<String> {
     let mut out = Preview(Vec::with_capacity(raw.len()));
     serde_json::to_writer_pretty(&mut out, &value).ok()?;
     String::from_utf8(out.0).ok()
+}
+
+#[cfg(test)]
+mod diagnostics {
+    use super::*;
+
+    #[test]
+    fn distinguish_certificate_names_dns_and_peer_alerts_without_exposing_details() {
+        let mismatch = connection_message(
+            "invalid peer certificate: NotValidForName, DnsName(private.example)",
+        )
+        .unwrap();
+        assert!(mismatch.starts_with("TLS"));
+        assert!(!mismatch.contains("private"));
+        assert!(connection_message("dns error").unwrap().starts_with("DNS"));
+        assert!(
+            tls_alert("received fatal alert: CertificateRequired")
+                .unwrap()
+                .contains("requires a client certificate")
+        );
+        assert!(
+            tls_alert("received fatal alert: UnknownCA")
+                .unwrap()
+                .contains("client identity")
+        );
+        assert!(tls_alert("broken pipe").is_none());
+    }
 }

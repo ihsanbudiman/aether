@@ -53,15 +53,22 @@ pub fn apply(s: &mut State) {
             "" => 0,
             value => match value.parse() {
                 Ok(v @ 1..=3600) => v,
-                _ => return s.notify("Use 1–3600 seconds or leave timeout blank."),
+                _ => {
+                    s.options.section = 0;
+                    return s.notify("Use 1–3600 seconds or leave timeout blank.");
+                }
             },
         };
         settings.max_redirects = match d.hops.trim().parse() {
             Ok(v @ 1..=20) => v,
-            _ => return s.notify("Use a redirect limit from 1 to 20."),
+            _ => {
+                s.options.section = 0;
+                return s.notify("Use a redirect limit from 1 to 20.");
+            }
         };
         settings.proxy = settings.proxy.trim().to_string();
         if !settings.valid_proxy() {
+            s.options.section = 2;
             return s
                 .notify("Use an HTTP or HTTPS proxy address without credentials, path or query.");
         }
@@ -77,15 +84,23 @@ pub fn apply(s: &mut State) {
 }
 fn cookie_url(s: &State) -> Option<String> {
     let r = &s.tab().request;
-    let url = model::expand(&r.url, &s.ws.vars_for(&r.folder)).ok()?;
-    url::Url::parse(&url)
-        .ok()
-        .filter(|u| matches!(u.scheme(), "http" | "https") && u.has_host())
-        .map(|_| url)
+    // Match Send's destination without committing any local variable assignments.
+    let mut vars = s.ws.vars_for(&r.folder);
+    s.ws.scripts(&r.folder)
+        .before(&r.pre_script, &mut vars)
+        .ok()?;
+    let url = model::expand_url(r.url.trim(), &vars).ok()?;
+    let parsed = url::Url::parse(&url).ok()?;
+    (matches!(parsed.scheme(), "http" | "https")
+        && parsed.has_host()
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && !url.contains(['\r', '\n', '\0']))
+    .then_some(url)
 }
 fn set_cookie(s: &mut State) {
     let Some(url) = cookie_url(s) else {
-        return s.notify("Enter a valid request URL first.");
+        return s.notify("Check the request URL, variables and pre-request scripts first.");
     };
     if s.network.is_none() {
         s.network = transport::Client::new().ok();
@@ -122,7 +137,7 @@ fn cookies(s: &State) -> El {
         hint("Cookie changes take effect immediately for the session. Enable cookies in General to send and receive them.")
     ])
 }
-fn toggle(name: &str, enabled: bool, change: impl Fn(&mut State) + 'static) -> El {
+pub(crate) fn toggle(name: &str, enabled: bool, change: impl Fn(&mut State) + 'static) -> El {
     line(10.)
         .h(32.)
         .child(label(name, 13., INK))
@@ -173,8 +188,16 @@ fn general(s: &State) -> El {
 }
 fn tls(s: &State) -> El {
     let d = &s.options.settings;
+    // Proxy origins cannot include userinfo, queries or fragments. Mask pasted credentials
+    // even while the invalid draft is waiting for Apply.
+    let change = |s: &mut State, v| s.options.settings.proxy = v;
+    let proxy = if d.proxy.contains(['@', '?', '#']) {
+        fields::secret(s, "proxy", &d.proxy, "http://localhost:8080", change)
+    } else {
+        fields::input(s, "proxy", &d.proxy, "http://localhost:8080", change)
+    };
     col().gap(11.).children([
-        named_field("Proxy",fields::input(s,"proxy",&d.proxy,"http://localhost:8080",|s,v|s.options.settings.proxy=v)),
+        named_field("Proxy",proxy),
         named_field("Trusted CA certificate",fields::input(s,"ca",&d.ca_path,"Path to PEM file",|s,v|s.options.settings.ca_path=v)),
         named_field("Client identity",fields::input(s,"identity",&d.identity_path,"Path to combined certificate and private key PEM",|s,v|s.options.settings.identity_path=v)),
         hint("Certificate verification is always enabled. Only local paths are stored with the request.")])
@@ -260,7 +283,143 @@ pub fn panel(s: &State) -> El {
     frame(
         "Request settings",
         620.,
-        col().gap(14.).child(tabs).child(content.h(243.)),
+        col().gap(14.).child(tabs).child(
+            content
+                .key(format!("options-{}", s.options.section))
+                .h(243.),
+        ),
         Some(footer("Apply")),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::test_runtime;
+
+    #[test]
+    fn invalid_proxy_returns_to_its_editor_without_applying_other_changes() {
+        let mut s = State::default();
+        s.new_tab();
+        s.request_options();
+        let mut rt = test_runtime(s, (760., 540.));
+        rt.click("switch-Use session cookies");
+        rt.click_by_role("button", "TLS & proxy");
+        rt.click("proxy");
+        rt.paste("http://user:synthetic@127.0.0.1");
+        rt.frame(1. / 60.);
+        assert!(!rt.accessibility_json().to_string().contains("synthetic"));
+        rt.click_by_role("button", "Description");
+        rt.click("dialog-confirm");
+        assert_eq!(rt.state.dialog, Dialog::Options);
+        assert!(!rt.state.tab().dirty);
+        assert!(!rt.state.notice.contains("synthetic"));
+        assert!(rt.find("proxy").is_some());
+    }
+
+    #[test]
+    fn session_cookie_and_http_version_reach_the_configured_loopback_proxy() {
+        use std::{
+            io::{BufRead, BufReader, Write},
+            net::TcpListener,
+            sync::mpsc,
+            time::Duration,
+        };
+        let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/api/check", origin.local_addr().unwrap());
+        let mut s = State::default();
+        s.new_tab();
+        s.ws.folder_details
+            .entry("My collection".into())
+            .or_default()
+            .scripts
+            .pre = format!(
+            "pm.variables.set('base', 'http://{}');",
+            origin.local_addr().unwrap()
+        );
+        s.edit(|r| {
+            r.pre_script = "pm.variables.set('path', 'api/check');".into();
+            r.set_url("{{base}}/{{path}}".into());
+        });
+        s.request_options();
+        let mut rt = test_runtime(s, (1440., 900.));
+        rt.click_by_role("button", "HTTP/1.1");
+        rt.click("switch-Use session cookies");
+        rt.click_by_role("button", "Cookies");
+        rt.click("cookie");
+        rt.paste("sid=synthetic-cookie; Path=/api");
+        rt.frame(1. / 60.);
+        assert!(
+            !rt.accessibility_json()
+                .to_string()
+                .contains("synthetic-cookie")
+        );
+        rt.click_by_role("button", "Add cookie");
+        assert!(rt.state.options.cookie.is_empty());
+        assert!(
+            !rt.accessibility_json()
+                .to_string()
+                .contains("synthetic-cookie")
+        );
+        rt.click_by_role("button", "TLS & proxy");
+        rt.click("proxy");
+        rt.paste(format!("http://{}", proxy.local_addr().unwrap()));
+        rt.frame(1. / 60.);
+        rt.click("dialog-confirm");
+        assert_eq!(rt.state.dialog, Dialog::None);
+        let request = rt.state.tab().request.clone();
+        assert_eq!(request.options.http_version, "HTTP/1.1");
+        assert_eq!(
+            request.options.proxy,
+            format!("http://{}", proxy.local_addr().unwrap())
+        );
+        assert!(!rt.state.ws.vars().contains_key("base"));
+        assert!(!rt.state.ws.vars().contains_key("path"));
+        let client = rt.state.network.as_ref().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let mut vars = rt.state.ws.vars_for(&request.folder);
+        rt.state
+            .ws
+            .scripts(&request.folder)
+            .before(&request.pre_script, &mut vars)
+            .unwrap();
+        let _cancel = client.send(request, vars, 5, move |result| tx.send(result).unwrap());
+        let expected = format!("GET {url} HTTP/1.1");
+        let server = std::thread::spawn(move || {
+            let (socket, _) = proxy.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let stream = BufReader::new(&socket);
+            let headers: Vec<_> = stream
+                .lines()
+                .map(Result::unwrap)
+                .take_while(|line| !line.is_empty())
+                .collect();
+            assert_eq!(headers[0], expected);
+            assert!(
+                headers
+                    .iter()
+                    .any(|h| h.eq_ignore_ascii_case("cookie: sid=synthetic-cookie"))
+            );
+            (&socket)
+                .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                .unwrap();
+        });
+        rx.recv_timeout(Duration::from_secs(6)).unwrap().unwrap();
+        server.join().unwrap();
+        rt.click("request-settings");
+        rt.click_by_role("button", "Cookies");
+        rt.click_by_role("button", "Clear all domains");
+        rt.click("dialog-cancel");
+        assert!(
+            rt.state
+                .network
+                .as_ref()
+                .unwrap()
+                .cookies_for(&url)
+                .is_empty()
+        );
+    }
 }

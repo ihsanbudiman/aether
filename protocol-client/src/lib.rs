@@ -15,6 +15,7 @@ use tokio::sync::{mpsc, oneshot};
 
 const MAX_MESSAGE: usize = 4 * 1024 * 1024;
 const MAX_EVENT: usize = 64 * 1024;
+const TRUNCATED: &str = "\n… preview limited to 64 KiB";
 type Result<T> = std::result::Result<T, String>;
 type Events = mpsc::Sender<Event>;
 
@@ -24,18 +25,12 @@ pub struct Method(MethodDescriptor);
 /// Use the same authority parsing as the wire client; never present a query or userinfo.
 pub fn origin(endpoint: &str, socket: bool) -> Result<String> {
     let uri = if socket {
-        endpoint
-            .trim()
-            .parse::<http::Uri>()
-            .map_err(|_| "Enter a WebSocket URL.")?
+        websocket::server_uri(endpoint)?
     } else {
         grpc::server_uri(endpoint)?
     };
     let scheme = uri.scheme_str().ok_or("Missing endpoint scheme.")?;
     let authority = uri.authority().ok_or("Missing server address.")?;
-    if authority.as_str().contains('@') || (socket && !matches!(scheme, "ws" | "wss")) {
-        return Err("Check the server address and remove embedded credentials.".into());
-    }
     Ok(format!("{scheme}://{authority}"))
 }
 
@@ -177,13 +172,18 @@ impl Session {
             .map_err(|_| "Session closed or busy. Try again.".into())
     }
     pub fn poll(&mut self) -> Option<Event> {
-        match self.events.try_recv() {
-            Ok(event) => Some(event),
-            Err(mpsc::error::TryRecvError::Empty) => None,
+        self.cancel.as_ref()?;
+        let event = match self.events.try_recv() {
+            Ok(event) => event,
+            Err(mpsc::error::TryRecvError::Empty) => return None,
             Err(mpsc::error::TryRecvError::Disconnected) => {
-                Some(Event::Finished(Err("Session ended unexpectedly.".into())))
+                Event::Finished(Err("Session ended unexpectedly.".into()))
             }
+        };
+        if matches!(event, Event::Finished(_)) {
+            self.cancel.take();
         }
+        Some(event)
     }
 }
 impl Drop for Session {
@@ -232,7 +232,8 @@ fn headers(raw: &str, websocket: bool) -> Result<HeaderMap> {
 fn clip(mut text: String) -> String {
     if text.len() > MAX_EVENT {
         text.truncate(text.floor_char_boundary(MAX_EVENT));
-        text.push_str("\n… preview limited to 64 KiB");
+        text.push_str(TRUNCATED);
+        text.shrink_to_fit();
     }
     text
 }
@@ -250,4 +251,25 @@ fn display_headers(map: &HeaderMap) -> String {
         lines.push(format!("{name}: {value}"));
     }
     clip(lines.join("\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clipped_events_release_the_full_message_allocation() {
+        let text = format!(
+            "{}🧪{}",
+            "x".repeat(MAX_EVENT - 1),
+            "y".repeat(MAX_MESSAGE - MAX_EVENT)
+        );
+        let preview = clip(text);
+        assert!(preview.ends_with("x\n… preview limited to 64 KiB"));
+        assert!(
+            preview.capacity() <= 2 * MAX_EVENT,
+            "retained {} bytes",
+            preview.capacity()
+        );
+    }
 }

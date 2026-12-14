@@ -49,7 +49,7 @@ app still installs on its own.
 <bin dir>  is $XDG_BIN_HOME, or ~/.local/bin
 <data dir> is $XDG_DATA_HOME, or ~/.local/share
 Setting RUNE_API_CLIENT_PREFIX overrides both (<prefix>/bin, <prefix>/share).
---auto-update enables signed GitHub updates on desktop startup for the full
+--auto-update re-enables signed GitHub updates (on by default) for the full
 release package. You can also enable or disable them later in Settings.
 Re-running install.sh upgrades in place; application data is untouched.
 EOF
@@ -187,7 +187,7 @@ if [ -z "$BIN_SRC_ARG" ] && [ -z "${RUNE_RUN_BIN:-}" ] && [ -n "$CLI_SRC" ] && [
         rm -f -- "$ROOT/$previous/$APP_BIN" "$ROOT/$previous/$CLI_BIN"
         rmdir -- "$ROOT/$previous" 2>/dev/null || true
     fi
-    if [ "$AUTO_UPDATE" = 1 ]; then touch "$ROOT/automatic"; fi
+    if [ "$AUTO_UPDATE" = 1 ] || [ -z "$previous" ]; then touch "$ROOT/automatic"; fi
     printf 'Manage automatic GitHub updates in Settings.\n'
 else
     [ "$AUTO_UPDATE" = 0 ] || die "--auto-update requires a complete release archive"

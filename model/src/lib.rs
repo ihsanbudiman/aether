@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 pub mod automation;
 pub mod csv;
+pub mod dataset;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -34,7 +35,7 @@ pub struct Part {
 }
 impl Part {
     fn literal_secret(&self) -> bool {
-        !self.file && sensitive(&self.name) && !self.value.is_empty() && !reference(&self.value)
+        !self.file && form_secret(&self.name, &self.value)
     }
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -181,7 +182,54 @@ pub struct Trashed {
 
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
+pub struct Preferences {
+    pub restore_tabs: bool,
+    pub editor_size: u8,
+    pub proportional: bool,
+    pub roomy: bool,
+    pub redirects: bool,
+    pub cookies: bool,
+    pub http_version: String,
+    pub response_format: String,
+    pub wrap: bool,
+    pub preview_mib: u8,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            restore_tabs: true,
+            editor_size: 13,
+            proportional: false,
+            roomy: false,
+            redirects: false,
+            cookies: false,
+            http_version: "Auto".into(),
+            response_format: "Auto".into(),
+            wrap: false,
+            preview_mib: 10,
+        }
+    }
+}
+
+impl Preferences {
+    pub fn new_request(&self) -> Request {
+        Request {
+            options: RequestOptions {
+                follow_redirects: self.redirects,
+                cookies: self.cookies,
+                http_version: self.http_version.clone(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct Workspace {
+    pub preferences: Preferences,
     pub trash: Vec<Trashed>,
     pub pending_purge: Vec<String>,
     pub folder_ids: BTreeMap<String, String>,
@@ -233,6 +281,7 @@ impl Default for Request {
 impl Default for Workspace {
     fn default() -> Self {
         Self {
+            preferences: Preferences::default(),
             trash: vec![],
             pending_purge: vec![],
             requests: vec![],
@@ -257,7 +306,29 @@ impl Default for Workspace {
         }
     }
 }
+fn ancestor_auth<'a>(
+    parents: &'a BTreeMap<String, FolderAuth>,
+    path: &str,
+) -> impl Iterator<Item = (&'a str, &'a FolderAuth)> {
+    std::iter::successors(Some(path), |p| p.rsplit_once('/').map(|(parent, _)| parent))
+        .filter_map(|p| parents.get_key_value(p))
+        .map(|(path, auth)| (path.as_str(), auth))
+}
+
 impl Workspace {
+    /// Check inherited references without cloning the request body on every frame.
+    pub fn missing_for(&self, request: &Request, vars: &BTreeMap<String, String>) -> Vec<String> {
+        if request.auth != Auth::Inherit {
+            return request.missing(vars);
+        }
+        let (scheme, key, value) = self
+            .inherited_auth(&request.folder)
+            .map_or((Auth::None, "", ""), |(_, a)| {
+                (a.scheme, a.key.as_str(), a.value.as_str())
+            });
+        request.missing_with_auth(vars, scheme, key, value)
+    }
+
     pub fn hidden(&self, id: &str) -> bool {
         self.trash
             .iter()
@@ -267,15 +338,8 @@ impl Workspace {
     }
 
     /// Missing entries inherit. An explicit No auth stops the search.
-    pub fn inherited_auth(&self, mut path: &str) -> Option<(&str, &FolderAuth)> {
-        loop {
-            if let Some((source, auth)) = self.folder_auth.get_key_value(path)
-                && auth.scheme != Auth::Inherit
-            {
-                return Some((source, auth));
-            }
-            path = path.rsplit_once('/')?.0;
-        }
+    pub fn inherited_auth(&self, path: &str) -> Option<(&str, &FolderAuth)> {
+        ancestor_auth(&self.folder_auth, path).find(|(_, auth)| auth.scheme != Auth::Inherit)
     }
 
     pub fn resolve_auth(&self, request: &mut Request) {
@@ -318,11 +382,73 @@ impl Workspace {
         map
     }
 }
-fn decode(raw: &str) -> (String, String) {
+// The first brace must begin the closing pair. In particular, a later
+// reference cannot close an unfinished one across intervening form fields.
+fn variable_tail(tail: &str) -> Option<(&str, &str)> {
+    let (name, close) = tail.split_at(tail.find(['{', '}'])?);
+    let rest = close.strip_prefix("}}")?;
+    (!name.trim().is_empty()).then_some((name, rest))
+}
+
+/// Delimiters in variable names are part of the name, not the surrounding URL.
+fn separator(text: &str, delimiter: char) -> Option<usize> {
+    let mut rest = text;
+    while let Some(i) = rest.find([delimiter, '{']) {
+        rest = &rest[i..];
+        if rest.starts_with(delimiter) {
+            return Some(text.len() - rest.len());
+        }
+        if let Some(tail) = rest.strip_prefix("{{") {
+            rest = variable_tail(tail).map_or(tail, |(_, after)| after);
+        } else {
+            rest = &rest[1..];
+        }
+    }
+    None
+}
+
+fn segments(text: &str) -> impl Iterator<Item = &str> {
+    let mut next = Some(text);
+    std::iter::from_fn(move || {
+        let rest = next.take()?;
+        if let Some(i) = separator(rest, '&') {
+            next = Some(&rest[i + 1..]);
+            Some(&rest[..i])
+        } else {
+            Some(rest)
+        }
+    })
+}
+
+/// Decode the surrounding form text without turning a plus in a variable name
+/// into a space or a percent escape in the name into another character.
+fn decode(mut raw: &str) -> (String, String) {
+    let mut protected = String::new();
+    while let Some((literal, tail)) = raw.split_once("{{") {
+        protected.push_str(literal);
+        protected.push_str("{{");
+        let Some((name, rest)) = variable_tail(tail) else {
+            raw = tail;
+            continue;
+        };
+        protected.extend(url::form_urlencoded::byte_serialize(name.as_bytes()));
+        protected.push_str("}}");
+        raw = rest;
+    }
+    let raw = if protected.is_empty() {
+        raw
+    } else {
+        protected.push_str(raw);
+        protected.as_str()
+    };
     url::form_urlencoded::parse(raw.as_bytes())
         .next()
         .map(|(k, v)| (k.into_owned(), v.into_owned()))
         .unwrap_or_default()
+}
+
+pub fn form_fields(text: &str) -> impl Iterator<Item = (String, String)> {
+    segments(text).filter(|s| !s.is_empty()).map(decode)
 }
 fn encoded(row: &Row) -> String {
     if let Some(raw) = &row.raw {
@@ -331,12 +457,36 @@ fn encoded(row: &Row) -> String {
             return raw.clone();
         }
     }
-    url::form_urlencoded::Serializer::new(String::new())
-        .append_pair(&row.key, &row.value)
-        .finish()
-        .replace("%7B%7B", "{{")
-        .replace("%7D%7D", "}}")
+    format!(
+        "{}={}",
+        encode_component(&row.key, true),
+        encode_component(&row.value, true)
+    )
 }
+
+/// Encode literal form text while keeping variable references intact until send.
+pub fn encode_form_component(text: &str) -> String {
+    encode_component(text, false)
+}
+
+fn encode_component(mut text: &str, query: bool) -> String {
+    let mut out = String::new();
+    while let Some((before, tail)) = text.split_once("{{") {
+        out.extend(url::form_urlencoded::byte_serialize(before.as_bytes()));
+        let Some((name, rest)) = variable_tail(tail) else {
+            out.push_str(if query { "{{" } else { "%7B%7B" });
+            text = tail;
+            continue;
+        };
+        out.push_str("{{");
+        out.push_str(name);
+        out.push_str("}}");
+        text = rest;
+    }
+    out.extend(url::form_urlencoded::byte_serialize(text.as_bytes()));
+    out
+}
+
 fn reference(s: &str) -> bool {
     s.trim()
         .strip_prefix("{{")
@@ -396,20 +546,35 @@ fn literal(row: &Row) -> bool {
     }
     !reference(val)
 }
+fn form_content_type(value: &str) -> bool {
+    value
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+}
+
 impl Request {
+    fn has_form_body(&self) -> bool {
+        self.body_kind == Body::Form
+            || (self.body_kind == Body::Raw
+                && self.headers.iter().any(|row| {
+                    row.enabled
+                        && row.key.trim().eq_ignore_ascii_case("content-type")
+                        && form_content_type(&row.value)
+                }))
+    }
+
     pub fn set_url(&mut self, url: String) {
-        let query = url
-            .split('#')
-            .next()
-            .unwrap()
-            .split_once('?')
-            .map(|(_, q)| q)
+        let base = &url[..separator(&url, '#').unwrap_or(url.len())];
+        let query = separator(base, '?')
+            .map(|i| &base[i + 1..])
             .unwrap_or_default();
         self.params = if query.is_empty() {
             vec![]
         } else {
-            query
-                .split('&')
+            segments(query)
                 .map(|s| {
                     let (key, value) = decode(s);
                     Row {
@@ -427,8 +592,8 @@ impl Request {
     pub fn sync_url(&mut self) {
         let (base, hash) = self
             .url
-            .split_at(self.url.find('#').unwrap_or(self.url.len()));
-        let mut out = base.split('?').next().unwrap().to_owned();
+            .split_at(separator(&self.url, '#').unwrap_or(self.url.len()));
+        let mut out = base[..separator(base, '?').unwrap_or(base.len())].to_owned();
         let mut sep = '?';
         for row in &mut self.params {
             let segment = encoded(row);
@@ -497,8 +662,8 @@ impl Request {
         if !self.options.valid_proxy() {
             names.push("Proxy credentials or invalid URL".into());
         }
-        if self.body_kind == Body::Form {
-            if self.body.split('&').any(raw_form_secret)
+        if self.has_form_body() {
+            if segments(&self.body).any(raw_form_secret)
                 || self.parts.iter().any(|p| form_secret(&p.name, &p.value))
             {
                 names.push("Form credential".into());
@@ -543,13 +708,11 @@ impl Request {
         if !self.options.valid_proxy() {
             self.options.proxy.clear();
         }
-        if self.body_kind == Body::Form {
+        if self.has_form_body() {
             self.parts.retain(|p| !form_secret(&p.name, &p.value));
             // Keep original octets of every surviving segment, including
             // duplicate keys, flag parameters and the user's choice of escapes.
-            self.body = self
-                .body
-                .split('&')
+            self.body = segments(&self.body)
                 .filter(|segment| !raw_form_secret(segment))
                 .collect::<Vec<_>>()
                 .join("&");
@@ -578,20 +741,31 @@ impl Request {
         }
     }
     pub fn missing(&self, vars: &BTreeMap<String, String>) -> Vec<String> {
+        self.missing_with_auth(vars, self.auth, &self.auth_key, &self.auth_value)
+    }
+
+    fn missing_with_auth(
+        &self,
+        vars: &BTreeMap<String, String>,
+        auth: Auth,
+        key: &str,
+        value: &str,
+    ) -> Vec<String> {
         let mut missing = std::collections::BTreeSet::new();
         let mut check = |s: &str| {
-            let _ = substitute(s, |key| {
+            // The editor checks this on every frame. Don't copy the entire body.
+            let _ = visit_variables(s, |_, key| {
                 if vars.get(key).is_none_or(String::is_empty) {
                     missing.insert(key.to_owned());
                 }
-                Ok("")
+                Ok(())
             });
         };
         check(&self.url);
-        if self.auth != Auth::None {
-            check(&self.auth_value);
-            if self.auth != Auth::Bearer {
-                check(&self.auth_key)
+        if auth != Auth::None {
+            check(value);
+            if auth != Auth::Bearer {
+                check(key)
             }
         }
         if self.body_kind == Body::Multipart {
@@ -611,18 +785,29 @@ impl Request {
         missing.into_iter().collect()
     }
 }
-fn substitute<T: AsRef<str>>(
+fn visit_variables(
     mut text: &str,
+    mut visit: impl FnMut(&str, &str) -> Result<(), String>,
+) -> Result<&str, String> {
+    while let Some((before, tail)) = text.split_once("{{") {
+        let (key, rest) = variable_tail(tail).ok_or("Invalid variable reference")?;
+        visit(before, key.trim())?;
+        text = rest;
+    }
+    Ok(text)
+}
+
+fn substitute<T: AsRef<str>>(
+    text: &str,
     mut lookup: impl FnMut(&str) -> Result<T, String>,
 ) -> Result<String, String> {
     let mut output = String::new();
-    while let Some((before, tail)) = text.split_once("{{") {
+    let rest = visit_variables(text, |before, key| {
         output.push_str(before);
-        let (key, rest) = tail.split_once("}}").ok_or("Unclosed variable reference")?;
-        output.push_str(lookup(key.trim())?.as_ref());
-        text = rest;
-    }
-    output.push_str(text);
+        output.push_str(lookup(key)?.as_ref());
+        Ok(())
+    })?;
+    output.push_str(rest);
     Ok(output)
 }
 pub fn expand(s: &str, vars: &BTreeMap<String, String>) -> Result<String, String> {
@@ -632,6 +817,18 @@ pub fn expand(s: &str, vars: &BTreeMap<String, String>) -> Result<String, String
             .map(String::as_str)
             .ok_or_else(|| format!("Missing variable {{{{{k}}}}}"))
     })
+}
+/// Expand URL templates once. A value inserted into the query is data within
+/// its parameter. Preserve existing literal escape sequences and bare flags.
+pub fn expand_url(s: &str, vars: &BTreeMap<String, String>) -> Result<String, String> {
+    let (base, fragment) = s.split_at(separator(s, '#').unwrap_or(s.len()));
+    let Some(mark) = separator(base, '?') else {
+        return expand(s, vars);
+    };
+    let mut url = expand(&base[..=mark], vars)?;
+    url.push_str(&expand_form(&base[mark + 1..], vars)?);
+    url.push_str(&expand(fragment, vars)?);
+    Ok(url)
 }
 /// Encode only substituted bytes. The surrounding form text is already encoded.
 pub fn expand_form(s: &str, vars: &BTreeMap<String, String>) -> Result<String, String> {
@@ -693,6 +890,37 @@ mod tests {
         let vars = ws.vars();
         assert_eq!(expand("token={{token}}", &vars).unwrap(), "token={{other}}");
         assert!(expand("{{missing}}", &vars).is_err());
+    }
+
+    #[test]
+    fn dynamic_multipart_names_protect_literals_and_keep_references() {
+        let request = Request {
+            body_kind: Body::Multipart,
+            parts: ["test-only-value", "{{credential}}"]
+                .map(|value| Part {
+                    name: "{{field}}".into(),
+                    value: value.into(),
+                    enabled: true,
+                    ..Default::default()
+                })
+                .into(),
+            ..Default::default()
+        };
+        assert_eq!(request.unsafe_fields(), ["Multipart credential"]);
+        let mut safe = request.clone();
+        safe.omit_unsafe();
+        assert_eq!(safe.parts, [request.parts[1].clone()]);
+        assert!(request.recovery_copy().parts.is_empty());
+        assert!(!interchange::curl(&request).contains("test-only-value"));
+        let mut ws = Workspace::default();
+        ws.folder_details
+            .entry(request.folder.clone())
+            .or_default()
+            .variables = vec![("credential".into(), "sensitive-fixture".into())];
+        ws.requests.push(request);
+        let output = interchange::postman_workspace(&ws, None);
+        assert!(!output.contains("test-only-value") && !output.contains("sensitive-fixture"));
+        assert!(output.contains("{{credential}}"));
     }
 
     #[test]

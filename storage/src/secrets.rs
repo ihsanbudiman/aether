@@ -44,7 +44,7 @@ fn command(id: &str, op: &Operation<'_>) -> Result<Command, String> {
         Operation::Store(_) => cmd
             .args(["store", "--label=Aether API Client"])
             .stdin(Stdio::piped()),
-        Operation::Clear => cmd.arg("clear"),
+        Operation::Clear => cmd.arg("clear").stderr(Stdio::piped()),
     };
     // Prefix even user-defined IDs so they cannot be parsed as CLI options.
     cmd.args(["application", "rune-api", "variable"])
@@ -63,7 +63,12 @@ fn run(id: &str, op: Operation<'_>) -> Result<Vec<u8>, String> {
         }
     }
     let result = child.wait_with_output().map_err(|_| UNAVAILABLE)?;
-    if !result.status.success() {
+    // secret-tool clear exits 1 without a diagnostic when no matching item
+    // exists. Real service failures report an error. Never forward it to logs.
+    let missing = matches!(op, Operation::Clear)
+        && result.status.code() == Some(1)
+        && result.stderr.is_empty();
+    if !result.status.success() && !missing {
         return Err(match op {
             Operation::Lookup => "Secret missing or keyring unavailable.",
             Operation::Store(_) => "Could not save the secret to the system keyring.",

@@ -81,6 +81,9 @@ fn receive(
     host: &str,
     state: &str,
 ) -> Option<Result<String, &'static str>> {
+    // BSD sockets can inherit the listener's nonblocking flag. The bounded
+    // reads below must wait for the browser to finish writing its headers.
+    stream.set_nonblocking(false).ok()?;
     stream
         .set_write_timeout(Some(Duration::from_secs(1)))
         .ok()?;
@@ -166,6 +169,33 @@ fn parse(request: &str, host: &str, state: &str) -> Option<Result<String, &'stat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn callback_waits_for_a_fragmented_browser_request_on_nonblocking_sockets() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let mut browser = TcpStream::connect(&host).unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        browser
+            .write_all(b"GET /callback?code=ok&state=nonce HTTP/1.1\r\n")
+            .unwrap();
+        let writer = thread::spawn({
+            let host = host.clone();
+            move || {
+                thread::sleep(Duration::from_millis(30));
+                write!(browser, "Host: {host}\r\n\r\n").unwrap();
+                let mut reply = String::new();
+                browser.read_to_string(&mut reply).unwrap();
+                reply
+            }
+        });
+        let outcome = receive(&mut stream, &host, "nonce");
+        drop(stream);
+        assert_eq!(outcome, Some(Ok("ok".into())));
+        assert!(writer.join().unwrap().starts_with("HTTP/1.1 200 OK"));
+    }
+
     #[test]
     fn callback_requires_exact_host_nonce_and_one_code() {
         let parse_query = |query: &str, host: &str| {

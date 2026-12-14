@@ -46,22 +46,18 @@ fn icon_button(
 }
 
 pub(crate) fn verb(method: &str) -> El {
-    let method = method.trim().to_ascii_uppercase();
-    let method = if method.is_empty() {
-        "GET"
-    } else {
-        method.as_str()
-    };
+    let method = method.trim();
+    let method = if method.is_empty() { "GET" } else { method };
     let color = method_color(method);
     mono(method, 11., color).font(TextStyle::new(11., 600.).mono().lh(13.).tracking(0.08))
 }
 
 fn method_of(request: &model::Request) -> String {
-    let method = request.method.trim().to_ascii_uppercase();
+    let method = request.method.trim();
     if method.is_empty() {
         "GET".to_string()
     } else {
-        method
+        method.to_owned()
     }
 }
 
@@ -92,7 +88,10 @@ fn environment(s: &State) -> (String, Tone) {
     }
 }
 
-pub fn toolbar(s: &State, overlays: &mut Vec<El>, wide: bool, system_dark: bool) -> El {
+pub fn toolbar(s: &State, overlays: &mut Vec<El>, cx: &rune::Cx<State>, system_dark: bool) -> El {
+    let inset = cx.titlebar_inset();
+    let available = cx.window_size().0 - inset;
+    let wide = available >= 1120.;
     let toggle = pressable(
         row()
             .center()
@@ -111,9 +110,14 @@ pub fn toolbar(s: &State, overlays: &mut Vec<El>, wide: bool, system_dark: bool)
             )),
         "Toggle sidebar",
     )
-    .help("Toggle sidebar  Ctrl+B")
+    .help(key_hint!("Toggle sidebar  ", "B"))
     .on_press(|state: &mut State| state.toggle_sidebar());
 
+    let search_label = if wide {
+        "Search requests and commands"
+    } else {
+        "Search"
+    };
     let search = pressable(
         line(8.)
             .key("command-search")
@@ -123,23 +127,12 @@ pub fn toolbar(s: &State, overlays: &mut Vec<El>, wide: bool, system_dark: bool)
             .border(1., rgb(EDGE))
             .radius(5.)
             .hover_fill(rgb(HOVER))
-            .children([
-                icon("search", 14., MUT),
-                caption(
-                    if wide {
-                        "Search requests and commands"
-                    } else {
-                        "Search"
-                    },
-                    13.,
-                    500.,
-                    SOFT,
-                ),
-                keycap("Ctrl+K"),
-            ]),
+            .child(icon("search", 14., MUT))
+            .children((available >= 720.).then(|| caption(search_label, 13., 500., SOFT)))
+            .children((available >= 760.).then(|| keycap(key_hint!("K")))),
         "Search commands",
     )
-    .help("Search requests and commands  Ctrl+K")
+    .help(key_hint!("Search requests and commands  ", "K"))
     .on_press(|state: &mut State| state.commands());
 
     let settings = icon_button(
@@ -165,10 +158,13 @@ pub fn toolbar(s: &State, overlays: &mut Vec<El>, wide: bool, system_dark: bool)
         .help(help)
         .on_press(f)
     };
-    line(if wide { 9. } else { 6. })
-        .h(TOOLBAR_HEIGHT)
-        .px(10.)
-        .child(icon("logo", 21., PRIMARY))
+    let bar = line(if wide { 9. } else { 6. });
+    #[cfg(target_os = "macos")]
+    let bar = bar.window_drag();
+    bar.h(TOOLBAR_HEIGHT)
+        .pl(inset + 10.)
+        .pr(10.)
+        .child(icon("logo", 21., PRIMARY).key("toolbar-logo"))
         .child(divider())
         .child(toggle)
         .child(workspace_menu(s, overlays, wide, system_dark))
@@ -176,7 +172,7 @@ pub fn toolbar(s: &State, overlays: &mut Vec<El>, wide: bool, system_dark: bool)
         .child(transfer(
             "Import",
             "import",
-            "Import cURL, OpenAPI or Postman data  Ctrl+I",
+            key_hint!("Import cURL, OpenAPI or Postman data  ", "I"),
             State::import,
         ))
         .child(transfer(
@@ -188,7 +184,17 @@ pub fn toolbar(s: &State, overlays: &mut Vec<El>, wide: bool, system_dark: bool)
         .child(search)
         .child(divider())
         .child(environment_menu(s, overlays, wide))
-        .child(settings.help("Settings"))
+        .child(if s.updater.restart.is_some() {
+            settings
+                .child(dot(GREEN).key("update-ready").absolute(17., 1.))
+                .help("Restart to update")
+        } else if s.updater.available() {
+            settings
+                .child(dot(GOLD).key("update-available").absolute(17., 1.))
+                .help("New version available")
+        } else {
+            settings.help("Settings")
+        })
 }
 
 fn rail_item(
@@ -256,7 +262,7 @@ pub fn rail(s: &State) -> El {
             rail_item(
                 "sliders",
                 false,
-                "Environments  Ctrl+E",
+                key_hint!("Environments  ", "E"),
                 "rail-environments",
                 |state: &mut State| state.environments(),
             ),
@@ -264,7 +270,7 @@ pub fn rail(s: &State) -> El {
             rail_item(
                 "play",
                 s.runner_view,
-                "Collection runner  Ctrl+R",
+                key_hint!("Collection runner  ", "R"),
                 "rail-runner",
                 State::run_collection,
             ),
@@ -309,6 +315,9 @@ fn request_tab(index: usize, tab: &crate::state::Tab, current: bool) -> El {
         mono(&method, 12., SOFT)
     } else {
         verb(&method)
+            .max_w(80.)
+            .truncate()
+            .help_when_truncated(&method)
     }];
     if running {
         children.push(dot(GOLD));
@@ -466,7 +475,10 @@ pub fn tabs(s: &State, overlays: &mut Vec<El>) -> El {
             line(0.)
                 .h_full()
                 .on_layout_tx(|s: &mut State, rect, tx| {
-                    if s.tab_content_width != rect[2] {
+                    if s.tab_content_width == rect[2] {
+                        // Horizontal scrolling changes position, not overflow.
+                        tx.live_only();
+                    } else {
                         s.tab_content_width = rect[2];
                         let active = if s.runner_view {
                             "runner-tab".to_owned()
@@ -602,7 +614,7 @@ fn new_menu(s: &State, overlays: &mut Vec<El>) -> El {
             .child(bold("New", 13., PRIMARY)),
         "New request",
     )
-    .help("New HTTP request  Ctrl+T")
+    .help(key_hint!("New HTTP request  ", "T"))
     .on_press(|state: &mut State| state.new_tab());
     let chevron = pressable(
         row()
@@ -759,7 +771,10 @@ fn environment_menu(s: &State, overlays: &mut Vec<El>, wide: bool) -> El {
             ]),
         format!("Environment: {env}"),
     )
-    .help(format!("Active environment: {env} · Manage with Ctrl+E"))
+    .help(format!(
+        "Active environment: {env} · Manage with {}",
+        key_hint!("E")
+    ))
     .on_press(move |s: &mut State, tx: &mut Tx| {
         tx.instant();
         s.fields.menu = (!open).then_some("quick-env");
@@ -817,7 +832,7 @@ fn matches_filter(request: &model::Request, needle: &str) -> bool {
 pub(crate) fn all_folders(s: &State) -> Vec<String> {
     fn add_with_prefixes(set: &mut BTreeSet<String>, path: &str) {
         let path = path.trim_matches('/');
-        if path.is_empty() {
+        if path.is_empty() || set.contains(path) {
             return;
         }
         let mut prefix = String::new();
@@ -855,24 +870,6 @@ fn last_segment(path: &str) -> &str {
         Some(pos) => &path[pos + 1..],
         None => path,
     }
-}
-
-fn folder_visible(s: &State, path: &str, needle: &str) -> bool {
-    if needle.is_empty() {
-        return true;
-    }
-    let prefix = format!("{path}/");
-    if s.ws
-        .folders
-        .iter()
-        .any(|p| (p == path || p.starts_with(&prefix)) && p.to_lowercase().contains(needle))
-    {
-        return true;
-    }
-    s.ws.requests.iter().any(|request| {
-        matches_filter(request, needle)
-            && (request.folder == path || request.folder.starts_with(&prefix))
-    })
 }
 
 fn menu_key(item: &TreeItem) -> String {
@@ -1090,13 +1087,17 @@ fn tree_toggle(open: bool, label: String) -> El {
     )
 }
 
+fn tree_height(s: &State) -> f32 {
+    if s.ws.preferences.roomy { 30. } else { 24. }
+}
+
 fn saved_row(s: &State, request: &model::Request, depth: usize, active_id: &str) -> El {
     let name = name_of(request);
     let chosen = !active_id.is_empty() && active_id == request.id;
     let id = request.id.clone();
     let target = TreeItem::Request(id.clone());
     let mut item = line(5.)
-        .h(24.)
+        .h(tree_height(s))
         .pl(tree_indent(depth))
         .pr(2.)
         .radius(5.)
@@ -1157,11 +1158,11 @@ fn saved_row(s: &State, request: &model::Request, depth: usize, active_id: &str)
         })
 }
 
-fn example_row(entry: &crate::responses::Entry, depth: usize) -> El {
+fn example_row(s: &State, entry: &crate::responses::Entry, depth: usize) -> El {
     let path = entry.path.clone();
     let code = entry.status.split_whitespace().next().unwrap_or_default();
     let item = line(8.)
-        .h(24.)
+        .h(tree_height(s))
         .pl(tree_indent(depth) + TOGGLE_WIDTH)
         .pr(8.)
         .radius(5.)
@@ -1187,23 +1188,6 @@ fn example_row(entry: &crate::responses::Entry, depth: usize) -> El {
         })
 }
 
-/// A saved request followed by its examples when they are expanded.
-fn push_request(
-    s: &State,
-    request: &model::Request,
-    depth: usize,
-    active_id: &str,
-    rows: &mut Vec<El>,
-) {
-    rows.push(saved_row(s, request, depth, active_id));
-    if !s.examples_open.contains(&request.id) {
-        return;
-    }
-    for entry in s.examples.get(&request.id).into_iter().flatten() {
-        rows.push(example_row(entry, depth + 1));
-    }
-}
-
 fn folder_row(s: &State, path: &str, depth: usize, open: bool) -> El {
     let name = last_segment(path);
     let root = depth == 0;
@@ -1222,7 +1206,7 @@ fn folder_row(s: &State, path: &str, depth: usize, open: bool) -> El {
     let target = TreeItem::Folder(path.to_string());
     let toggle_path = path.to_string();
     let row_el = line(6.)
-        .h(24.)
+        .h(tree_height(s))
         .pl(tree_indent(depth))
         .pr(4.)
         .key(format!("folder-{path}"))
@@ -1281,75 +1265,202 @@ fn folder_row(s: &State, path: &str, depth: usize, open: bool) -> El {
     })
 }
 
-fn append_folder(
-    s: &State,
-    folders: &[String],
-    parent: &str,
-    needle: &str,
-    active_id: &str,
-    rows: &mut Vec<El>,
-) {
-    for path in folders
-        .iter()
-        .filter(|path| parent_of(path) == parent && folder_visible(s, path, needle))
-    {
-        // Leave room for the verb, inline editor and actions even at the minimum width.
-        let depth = path.matches('/').count().min(3);
-        let open = !needle.is_empty() || !s.collapsed.contains(path);
-        rows.push(folder_row(s, path, depth, open));
-        if open {
-            if let Some(field) = rename_field(s, &TreeItem::Folder(path.clone()), true) {
-                rows.push(
-                    line(6.)
-                        .h(28.)
-                        .pl(39. + TREE_STEP * depth as f32)
-                        .pr(4.)
-                        .key("creating-folder")
-                        .child(icon("folder", 15., MUT))
-                        .child(field),
-                );
+// Keep the ordering index small. The display names, controls and handlers are
+// built only for rows near the viewport. Handlers still capture persistent IDs.
+enum TreeRow {
+    Folder {
+        path: String,
+        open: bool,
+    },
+    Creating {
+        depth: usize,
+    },
+    Request {
+        index: usize,
+        depth: usize,
+    },
+    Example {
+        request: usize,
+        index: usize,
+        depth: usize,
+    },
+}
+
+impl TreeRow {
+    fn key(&self, s: &State) -> String {
+        match self {
+            Self::Folder { path, .. } => format!("folder-{path}"),
+            Self::Creating { .. } => "creating-folder".into(),
+            Self::Request { index, .. } => format!("saved-request-{}", s.ws.requests[*index].id),
+            Self::Example { request, index, .. } => {
+                let entry = &s.examples[&s.ws.requests[*request].id][*index];
+                format!("example-row-{}", entry.path.display())
             }
-            append_folder(s, folders, path, needle, active_id, rows);
-            for request in &s.ws.requests {
-                if request.folder == *path && matches_filter(request, needle) {
-                    push_request(s, request, depth + 1, active_id, rows);
-                }
+        }
+    }
+
+    fn build(&self, s: &State) -> El {
+        match self {
+            Self::Folder { path, open } => {
+                folder_row(s, path, path.matches('/').count().min(3), *open)
+            }
+            Self::Creating { depth } => {
+                let Some(edit) = s.rename.as_ref() else {
+                    return el();
+                };
+                line(6.)
+                    .h(28.)
+                    .pl(39. + TREE_STEP * *depth as f32)
+                    .pr(4.)
+                    .child(icon("folder", 15., MUT))
+                    .child(rename_input(s, &edit.name))
+            }
+            Self::Request { index, depth } => {
+                let active_id = if s.config().is_none() && !s.runner_view {
+                    s.tab().request.id.as_str()
+                } else {
+                    ""
+                };
+                saved_row(s, &s.ws.requests[*index], *depth, active_id)
+            }
+            Self::Example {
+                request,
+                index,
+                depth,
+            } => {
+                let entry = &s.examples[&s.ws.requests[*request].id][*index];
+                example_row(s, entry, *depth)
             }
         }
     }
 }
 
-fn collections_tree(s: &State) -> El {
-    let needle = s.filter.trim().to_lowercase();
+fn tree_rows(s: &State, needle: &str) -> Vec<TreeRow> {
+    #[derive(Default)]
+    struct Group<'a> {
+        children: Vec<&'a str>,
+        requests: Vec<usize>,
+    }
     let folders = all_folders(s);
-    let active_id: String = s
-        .tabs
-        .get(s.active)
-        .filter(|_| s.config().is_none())
-        .map_or_else(String::new, |tab| tab.request.id.clone());
-
-    let mut rows: Vec<El> = Vec::new();
-    for request in &s.ws.requests {
-        if request.folder.is_empty() && matches_filter(request, &needle) {
-            push_request(s, request, 0, &active_id, &mut rows);
+    let mut groups = std::collections::HashMap::<&str, Group>::new();
+    for (index, request) in s.ws.requests.iter().enumerate() {
+        if matches_filter(request, needle) {
+            groups
+                .entry(&request.folder)
+                .or_default()
+                .requests
+                .push(index);
         }
     }
-    append_folder(s, &folders, "", &needle, &active_id, &mut rows);
+    // Descendants precede parents here. One matching request or empty folder
+    // reveals its entire ancestry without searching all requests at each level.
+    for path in folders.iter().rev() {
+        if needle.is_empty()
+            || groups.contains_key(path.as_str())
+            || path.to_lowercase().contains(needle)
+        {
+            groups
+                .entry(parent_of(path))
+                .or_default()
+                .children
+                .push(path);
+        }
+    }
+    let mut rows = Vec::new();
+    enum Visit<'a> {
+        Folder(&'a str),
+        Requests(&'a str, usize),
+    }
+    let mut stack = Vec::new();
+    if let Some(root) = groups.get("") {
+        stack.extend(root.children.iter().copied().map(Visit::Folder));
+        stack.push(Visit::Requests("", 0));
+    }
+    while let Some(visit) = stack.pop() {
+        match visit {
+            Visit::Folder(path) => {
+                let open = !needle.is_empty() || !s.collapsed.contains(path);
+                rows.push(TreeRow::Folder {
+                    path: path.into(),
+                    open,
+                });
+                if !open {
+                    continue;
+                }
+                let depth = path.matches('/').count().min(3);
+                if s.rename.as_ref().is_some_and(|r| {
+                    r.creating && matches!(&r.item, TreeItem::Folder(p) if p == path)
+                }) {
+                    rows.push(TreeRow::Creating { depth });
+                }
+                if let Some(group) = groups.get(path) {
+                    stack.push(Visit::Requests(path, depth + 1));
+                    stack.extend(group.children.iter().copied().map(Visit::Folder));
+                }
+            }
+            Visit::Requests(path, depth) => {
+                for &index in &groups[path].requests {
+                    rows.push(TreeRow::Request { index, depth });
+                    let id = &s.ws.requests[index].id;
+                    if s.examples_open.contains(id)
+                        && let Some(entries) = s.examples.get(id)
+                    {
+                        rows.extend((0..entries.len()).map(|i| TreeRow::Example {
+                            request: index,
+                            index: i,
+                            depth: depth + 1,
+                        }));
+                    }
+                }
+            }
+        }
+    }
+    rows
+}
 
+fn collections_tree(s: &State) -> El {
+    let needle = s.filter.trim().to_lowercase();
+    let items = tree_rows(s, &needle);
+    let mut rows = Vec::new();
+    if !items.is_empty() {
+        let dark = neutral_kit().dark;
+        let items = std::rc::Rc::new(items);
+        let keys = items.clone();
+        rows.push(
+            col()
+                .key("collection-rows")
+                .w_full()
+                .growth(Default::default())
+                .virtual_rows(
+                    items.len(),
+                    tree_height(s),
+                    move |s: &State, i| keys[i].key(s).into(),
+                    move |s: &State, i| with_appearance(dark, || items[i].build(s)),
+                )
+                // Fixed-height rows need only one extra screen on each side.
+                .virtual_overscan(1., 0.65),
+        );
+    }
     if rows.is_empty() {
         rows.push(if !needle.is_empty() {
-            col().px(14.).pt(22.).gap(6.).children([
-                caption("No requests match", 13., 550., INK),
-                label(&s.filter, 12., MUT),
-                pressable(button("Clear filter", Some("x")), "Clear filter")
-                    .on_press(|state: &mut State| state.filter.clear())
-                    .mt(6.),
-            ])
+            col()
+                .key("no-matching-requests")
+                .px(14.)
+                .pt(22.)
+                .gap(6.)
+                .children([
+                    caption("No requests match", 13., 550., INK),
+                    label(&s.filter, 12., MUT),
+                    pressable(button("Clear filter", Some("x")), "Clear filter")
+                        .on_press(|state: &mut State| state.filter.clear())
+                        .mt(6.),
+                ])
         } else {
             pressable(
                 button("New collection", Some("collection")),
                 "New collection",
             )
+            .key("empty-collection-action")
             .mt(8.)
             .mx(5.)
             .on_press(|state: &mut State| state.folder(""))
@@ -1363,6 +1474,7 @@ fn collections_tree(s: &State) -> El {
     {
         rows.push(
             col()
+                .key("no-saved-requests")
                 .mx(7.)
                 .mt(14.)
                 .pt(14.)
@@ -1380,7 +1492,7 @@ fn collections_tree(s: &State) -> El {
                             .child(icon("save", 14., PRIMARY))
                             .child(bold("Save request", 12., PRIMARY))
                             .child(spacer())
-                            .child(keycap("Ctrl+S")),
+                            .child(keycap(key_hint!("S"))),
                         "Save request",
                     )
                     .on_press(State::save),
@@ -1448,49 +1560,73 @@ fn history_list(s: &State) -> El {
         ]);
     }
 
-    let mut rows: Vec<El> = Vec::new();
-    for (index, entry) in s.ws.history.iter().enumerate() {
-        let name = s.history_name(index);
+    let dark = neutral_kit().dark;
+    col()
+        .mx(5.)
+        .pt(4.)
+        .child(
+            col()
+                .key("history-rows")
+                .w_full()
+                .growth(Default::default())
+                .virtual_rows(
+                    s.ws.history.len(),
+                    36.,
+                    |_: &State, i| format!("history-{i}").into(),
+                    move |s: &State, i| with_appearance(dark, || history_row(s, i)),
+                )
+                .virtual_overscan(1., 0.65),
+        )
+        .child(el().h(5.))
+}
 
-        let mut meta = match format_clock(entry.time) {
-            Some(clock) => format!("{clock} · "),
-            None => String::new(),
-        };
-        meta.push_str(&format!(
-            "{} · {}",
-            format_elapsed(entry.elapsed_ms),
-            format_bytes(entry.bytes)
-        ));
+fn history_row(s: &State, index: usize) -> El {
+    let Some(entry) = s.ws.history.get(index) else {
+        return el();
+    };
+    let name = s.history_name(index);
 
-        let color = status_color(&entry.status);
-        let status = entry.status.clone();
-        let label_text = format!("{name}, {status}");
-        rows.push(
-            pressable(
-                line(8.)
-                    .h(36.)
-                    .pl(10.)
-                    .pr(9.)
-                    .radius(5.)
-                    .key(format!("history-{index}"))
-                    .child(row().w(41.).justify_end().child(verb(&entry.method)))
-                    .child(
-                        col()
-                            .grow(1.)
-                            .min_w(0.)
-                            .justify_center()
-                            .gap(1.)
-                            .child(label(&name, 13., SOFT))
-                            .child(caption(&meta, 11., 450., DIM)),
-                    )
-                    .child(caption(&status, 12., 500., color)),
-                label_text,
+    let mut meta = match format_clock(entry.time) {
+        Some(clock) => format!("{clock} · "),
+        None => String::new(),
+    };
+    meta.push_str(&format!(
+        "{} · {}",
+        format_elapsed(entry.elapsed_ms),
+        format_bytes(entry.bytes)
+    ));
+
+    let color = status_color(&entry.status);
+    let status = entry.status.clone();
+    let label_text = format!("{name}, {status}");
+    pressable(
+        line(8.)
+            .h(36.)
+            .pl(10.)
+            .pr(9.)
+            .radius(5.)
+            .key(format!("history-{index}"))
+            .child(
+                row().w(41.).justify_end().child(
+                    verb(&entry.method)
+                        .max_w(41.)
+                        .truncate()
+                        .help_when_truncated(&entry.method),
+                ),
             )
-            .on_press(move |state: &mut State| state.open_history(index)),
-        );
-    }
-
-    col().mx(5.).pt(4.).children(rows).child(el().h(5.))
+            .child(
+                col()
+                    .grow(1.)
+                    .min_w(0.)
+                    .justify_center()
+                    .gap(1.)
+                    .child(label(&name, 13., SOFT))
+                    .child(caption(&meta, 11., 450., DIM)),
+            )
+            .child(caption(&status, 12., 500., color)),
+        label_text,
+    )
+    .on_press(move |state: &mut State| state.open_history(index))
 }
 
 fn filter_row(s: &State) -> El {
@@ -1592,24 +1728,16 @@ pub fn sidebar(s: &State) -> El {
         .border_sides([0., 0., 1., 0.], rgb(EDGE))
         .children([title, heading_actions]);
 
-    // Memoize only the scrolling list while the divider moves. Keep its key
-    // stable (memo supplies the root key), and keep building mounted text
-    // fields so Fields::finish_frame doesn't drop their selection or undo.
-    let key = if s.history { "history-list" } else { "tree" };
-    let list = || {
-        let viewport = col().grow(1.).min_h(0.).scroll(Default::default());
-        if s.history {
-            viewport.child(history_list(s))
-        } else {
-            viewport
-                .on_secondary_press(tree_context(None))
-                .child(collections_tree(s))
-        }
-    };
-    let body = if s.resizing_editor && s.rename.is_none() {
-        rune::memo(key, (width.to_bits(), &s.filter), list)
+    // Rebuild the lightweight row index even during a resize. Background
+    // completions can replace the example list or insert history at any time.
+    let viewport = col().grow(1.).min_h(0.).scroll(Default::default());
+    let body = if s.history {
+        viewport.key("history-list").child(history_list(s))
     } else {
-        list().key(key)
+        viewport
+            .key("tree")
+            .on_secondary_press(tree_context(None))
+            .child(collections_tree(s))
     };
 
     let mut sidebar = col()
@@ -1646,4 +1774,170 @@ pub fn sidebar(s: &State) -> El {
         }
     }
     sidebar.child(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shortcut_labels_use_the_platform_modifier_and_tabs_keep_method_case() {
+        let mut state = State::default();
+        state.new_tab();
+        state.tab_mut().request.method = "Custom-Method".into();
+        let mut rt = rune::Runtime::new(state, crate::view, (1440., 900.), rune::Env::default());
+        rt.frame(1. / 60.);
+        let search = if cfg!(target_os = "macos") {
+            "Cmd+K"
+        } else {
+            "Ctrl+K"
+        };
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some(search))
+        );
+        assert_eq!(
+            rt.find_all_by_role("button", "Custom-Method Untitled")
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn large_tree_mounts_a_window_and_keeps_row_actions_bound_to_the_right_request() {
+        let mut state = State::default();
+        state.new_tab();
+        state.ws.folders = vec!["API".into(), "Empty".into()];
+        state.ws.requests = (0..1000)
+            .map(|i| model::Request {
+                id: format!("item-{i}"),
+                name: format!("List {i:03}"),
+                revision: 1,
+                folder: format!("API/Group {:02}", i / 10),
+                ..Default::default()
+            })
+            .collect();
+        let mut rt =
+            rune::Runtime::new(state, crate::view, (1100., 640.), rune::Env::new(true, 1.));
+        rt.set_system_reduced_motion(true);
+        rt.frame(1. / 60.);
+        let mounted = rt
+            .elements()
+            .iter()
+            .filter(|e| {
+                e.key
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("saved-request-"))
+            })
+            .count();
+        assert!((1..60).contains(&mounted), "{mounted} requests mounted");
+        for i in [500, 990, 45, 160] {
+            let key = format!("saved-request-item-{i}");
+            rt.update(|_, tx| tx.scroll_center_in_instant("tree", &key));
+            rt.frame(1. / 60.);
+            assert!(
+                rt.elements().iter().any(|e| {
+                    e.key.as_deref() == Some(key.as_str()) && (80.0..616.0).contains(&e.rect[1])
+                }),
+                "Row {i} is outside the viewport"
+            );
+        }
+        rt.update(|_, tx| tx.scroll_to_bottom_instant("tree"));
+        rt.click("saved-request-item-999");
+        assert_eq!(rt.state.tab().request.id, "item-999");
+        rt.update(|s, _| {
+            s.filter = "LiSt 001".into();
+            s.collapsed.insert("API".into());
+            s.ws.preferences.roomy = true;
+        });
+        rt.frame(1. / 60.);
+        assert_eq!(
+            rt.find_all_by_role("button", "Open settings for API").len(),
+            1
+        );
+        assert!(
+            rt.find_all_by_role("button", "Open settings for Empty")
+                .is_empty()
+        );
+        rt.click("saved-request-item-1");
+        assert_eq!(rt.state.tab().request.id, "item-1");
+        rt.update(|s, _| s.filter.clear());
+        rt.frame(1. / 60.);
+        assert!(rt.find_all_by_role("button", "Open List 001").is_empty());
+        rt.click_by_role("button", "Expand API");
+        rt.click("multi-select");
+        rt.click("saved-request-item-3");
+        assert!(rt.state.selection.ids.contains("item-3"));
+        assert_eq!(rt.state.tab().request.id, "item-1");
+    }
+
+    #[test]
+    fn creating_a_child_from_filtered_results_keeps_the_editor_in_view() {
+        let mut state = State::default();
+        state.new_tab();
+        state.ws.folders = (0..1000).map(|i| format!("Work{i:04}")).collect();
+        state.filter = "Work0999".into();
+        let mut rt = rune::Runtime::new(state, crate::view, (1100., 640.), rune::Env::default());
+        rt.set_system_reduced_motion(true);
+        rt.frame(1. / 60.);
+        rt.update(|s, tx| {
+            s.begin_rename(TreeItem::Folder("Work0999".into()), true);
+            s.poll(0., tx);
+        });
+        rt.frame(1. / 60.);
+        assert!(rt.elements().iter().any(|e| {
+            e.key.as_deref() == Some("tree-rename")
+                && e.focused
+                && (80.0..620.0).contains(&e.rect[1])
+        }));
+        rt.paste("Nested");
+        rt.frame(1. / 60.);
+        assert_eq!(rt.state.rename.as_ref().unwrap().name, "Nested");
+        rt.update(|s, _| s.finish_rename());
+        assert!(
+            rt.state
+                .ws
+                .folders
+                .iter()
+                .any(|path| path == "Work0999/Nested")
+        );
+    }
+
+    #[test]
+    fn toolbar_clears_window_controls_and_reclaims_full_screen_space() {
+        for width in [760., 800., 840., 1440.] {
+            let mut state = State::default();
+            state.new_tab();
+            state.ws.environments[1].name = "Long environment name".into();
+            let mut rt =
+                rune::Runtime::new(state, crate::view, (width, 540.), rune::Env::new(true, 2.));
+            for &font in rune_theme_opencode::FONTS {
+                rt.add_font(font);
+            }
+            let (sans, mono) = rune_theme_opencode::FAMILIES;
+            rt.set_font_families(sans, mono);
+            rt.set_system_reduced_motion(true);
+            for inset in [rune::Chrome::DEFAULT.titlebar_inset(), 0., 80.] {
+                rt.set_titlebar_inset(inset);
+                rt.frame(1. / 60.);
+                let elements = rt.elements();
+                let rect = |key: &str| {
+                    elements
+                        .iter()
+                        .find(|e| e.key.as_deref() == Some(key))
+                        .unwrap()
+                        .rect
+                };
+                let [logo, _, size, _] = rect("toolbar-logo");
+                assert_eq!(logo, inset + 10.);
+                assert!(rect("sidebar-toggle")[0] >= logo + size);
+                let [settings, _, size, _] = rect("settings");
+                assert!(
+                    settings + size <= width - 10.,
+                    "{settings} + {size} at {width}"
+                );
+            }
+        }
+    }
 }

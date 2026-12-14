@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod appearance;
 mod automation;
+#[cfg(test)]
+mod benchmarks;
 mod bulk;
 mod config;
 mod dialogs;
@@ -17,6 +20,7 @@ mod protocols;
 mod responses;
 mod runner;
 mod schema;
+mod settings;
 mod state;
 mod transfer;
 mod ui;
@@ -54,10 +58,7 @@ fn pane_handle(side: bool, initial: f32, min: f32, max: f32) -> El {
         .on_drag(move |s: &mut State, d: &mut Drag, tx: &mut Tx| {
             tx.instant();
             match d.phase {
-                Phase::Down => {
-                    d.data = initial;
-                    s.resizing_editor = !side;
-                }
+                Phase::Down => d.data = initial,
                 Phase::Move => {
                     if side {
                         s.ws.sidebar = (d.data + d.dx).clamp(min, max);
@@ -66,7 +67,6 @@ fn pane_handle(side: bool, initial: f32, min: f32, max: f32) -> El {
                     }
                 }
                 Phase::Up => {
-                    s.resizing_editor = false;
                     if d.clicks == 2 {
                         if side {
                             s.ws.sidebar = 212.;
@@ -151,7 +151,6 @@ fn workspace_view(s: &State, cx: &mut Cx<State>, system_dark: bool) -> El {
                 2 => tab.request.headers.len(),
                 _ => 4,
             };
-            let body_lines = tab.request.body.lines().count().clamp(6, 40) as f32;
             let warning = if missing.is_empty() { 0. } else { 28. };
             let room = pane_height - SPLITTER_HEIGHT;
             let cap = (room * 0.56).max(216.);
@@ -160,12 +159,17 @@ fn workspace_view(s: &State, cx: &mut Cx<State>, system_dark: bool) -> El {
                 1 => 244.,
                 // Grow with the payload up to the automatic split limit.
                 3 if tab.request.body_kind == model::Body::None && !tab.graphql => 230.,
-                3 => 148. + 19. * body_lines,
+                3 => 148. + 19. * tab.request.body.lines().take(40).count().max(6) as f32,
                 _ => 287.,
             } + warning;
             let min = editor::grid_height(0, f32::MAX) + warning;
             // Leave enough space to read the response beneath both toolbars.
-            let max = (room - 170.).max(min);
+            let reserve = if tab.find && tab.viewer.filter {
+                216.
+            } else {
+                170.
+            };
+            let max = (room - reserve).max(min);
             let split = if s.ws.split > 0. {
                 s.ws.split
             } else {
@@ -187,7 +191,10 @@ fn workspace_view(s: &State, cx: &mut Cx<State>, system_dark: bool) -> El {
                 viewer::result(s, &mut overlays, workspace_width, &missing).key(format!(
                     "result-{}-{}",
                     tab.id,
-                    if tab.running.is_some() {
+                    if tab.response.is_none() && matches!(tab.media, Some(viewer::Media::Events(_)))
+                    {
+                        "events"
+                    } else if tab.running.is_some() {
                         "pending"
                     } else if !tab.error.is_empty() {
                         "error"
@@ -204,7 +211,7 @@ fn workspace_view(s: &State, cx: &mut Cx<State>, system_dark: bool) -> El {
         .w_full()
         .h_full()
         .fill(rgb(CHROME))
-        .child(navigation::toolbar(s, &mut overlays, w >= 1120., system_dark).key("toolbar"))
+        .child(navigation::toolbar(s, &mut overlays, cx, system_dark).key("toolbar"))
         .child(shell.child(workspace.key("workspace")));
     if let Some(panel) = dialogs::panel(s, &mut overlays) {
         root = root.child(
@@ -217,12 +224,14 @@ fn workspace_view(s: &State, cx: &mut Cx<State>, system_dark: bool) -> El {
                 .fill(rgb(SHADOW).alpha(0.62))
                 .child(panel)
                 .modal_tx(false, |s: &mut State, tx| {
-                    tx.instant();
-                    s.dismiss()
+                    if s.workspace_progress().is_none() {
+                        tx.instant();
+                        s.dismiss()
+                    }
                 }),
         );
     }
-    if !s.notice.is_empty() || !s.storage_error.is_empty() {
+    if s.workspace_progress().is_none() && (!s.notice.is_empty() || !s.storage_error.is_empty()) {
         let err = !s.storage_error.is_empty();
         let msg = if err { &s.storage_error } else { &s.notice };
         let notice_x = if workspace_width < 700. {
@@ -278,6 +287,9 @@ fn workspace_view(s: &State, cx: &mut Cx<State>, system_dark: bool) -> El {
 }
 
 fn keys(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.workspace_progress().is_some() {
+        return true;
+    }
     if s.dialog == Dialog::Schema && matches!(ev.key, Key::Up | Key::Down | Key::Enter) {
         tx.instant();
         schema::navigate(s, ev.key.clone());
@@ -363,6 +375,11 @@ fn keys(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     true
 }
 fn main() {
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--finish-update")) {
+        state::updates::finish_windows_update();
+        return;
+    }
     let spec = AppSpec {
         fonts: rune_theme_opencode::FONTS,
         families: rune_theme_opencode::FAMILIES,
@@ -374,8 +391,10 @@ fn main() {
     let (choice, initialize) = storage::data_dir()
         .map(|dir| appearance::Appearance::load(&dir))
         .unwrap_or_default();
-    spec.with_init(move || State::start(choice, initialize))
-        .color_scheme(choice.native())
+    let app = spec.with_init(move || State::start(choice, initialize));
+    #[cfg(target_os = "macos")]
+    let app = app.titlebar(rune::Titlebar::new(navigation::TOOLBAR_HEIGHT));
+    app.color_scheme(choice.native())
         .on_key_capture(keys)
         .on_close_request(|s, _| {
             if s.can_quit() {

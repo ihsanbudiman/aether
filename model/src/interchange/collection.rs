@@ -8,7 +8,7 @@ use crate::{Auth, FolderAuth, FolderDetails, Request, Workspace};
 
 const SCHEMA: &str = "https://schema.postman.com/collection/json/v2.1.0/draft-07/collection.json";
 
-fn note_reference(text: &str, names: &mut BTreeSet<String>) {
+pub(super) fn note_reference(text: &str, names: &mut BTreeSet<String>) {
     for part in text.split("{{").skip(1) {
         if let Some((name, _)) = part.split_once("}}") {
             names.insert(name.trim().to_owned());
@@ -23,28 +23,49 @@ fn auth_credentials(scheme: Auth, key: &str, value: &str, names: &mut BTreeSet<S
     note_reference(value, names);
 }
 
-pub(super) fn record_credentials(r: &Request, names: &mut BTreeSet<String>) {
+pub(super) fn record_credentials(
+    r: &Request,
+    parents: &BTreeMap<String, FolderAuth>,
+    names: &mut BTreeSet<String>,
+) {
     auth_credentials(r.auth, &r.auth_key, &r.auth_value, names);
-    for row in r
-        .params
-        .iter()
-        .chain(&r.headers)
-        .filter(|r| crate::sensitive(&r.key))
+    if r.url.contains('@')
+        && let (_, Some((user, pass))) = super::strip_url_userinfo(&r.url)
     {
-        note_reference(&row.value, names)
+        auth_credentials(Auth::Basic, &user, &pass, names);
+    }
+    for (scheme, rows) in [(Auth::Header, &r.headers), (Auth::Query, &r.params)] {
+        let keys = managed_keys(parents, &r.folder, scheme);
+        for row in rows {
+            let managed = keys.iter().any(|key| same_key(scheme, &row.key, key))
+                || (r.auth == scheme && same_key(scheme, &row.key, &r.auth_key));
+            if managed || crate::sensitive(&row.key) || row.key.contains("{{") {
+                note_reference(&row.value, names)
+            }
+        }
+    }
+    if r.has_form_body() {
+        for (name, value) in crate::form_fields(&r.body) {
+            if crate::sensitive(&name) || name.contains("{{") {
+                note_reference(&value, names);
+            }
+        }
     }
     for part in r
         .parts
         .iter()
-        .filter(|p| !p.file && crate::sensitive(&p.name))
+        .filter(|p| !p.file && (crate::sensitive(&p.name) || p.name.contains("{{")))
     {
         note_reference(&part.value, names)
     }
 }
 
 pub(super) fn secret_name(name: &str, credentials: &BTreeSet<String>) -> bool {
+    credentials.contains(name) || credential_field(name)
+}
+
+pub(super) fn credential_field(name: &str) -> bool {
     crate::sensitive(name)
-        || credentials.contains(name)
         || matches!(
             name.to_ascii_lowercase().as_str(),
             "passwd"
@@ -56,35 +77,38 @@ pub(super) fn secret_name(name: &str, credentials: &BTreeSet<String>) -> bool {
         )
 }
 
-/// A literal duplicate of a managed key must not sneak into a child header/URL.
-/// Resolve only the key *name*, without copying the parent's credential into the draft.
+fn same_key(scheme: Auth, name: &str, managed: &str) -> bool {
+    if scheme == Auth::Header {
+        name.trim().eq_ignore_ascii_case(managed.trim())
+    } else {
+        name == managed
+    }
+}
+
+// No auth stops inheritance for sending, but does not make a copied key public.
+pub(super) fn managed_keys<'a>(
+    parents: &'a BTreeMap<String, FolderAuth>,
+    path: &str,
+    scheme: Auth,
+) -> Vec<&'a str> {
+    crate::ancestor_auth(parents, path)
+        .filter(|(_, auth)| auth.scheme == scheme && !auth.key.trim().is_empty())
+        .map(|(_, auth)| auth.key.as_str())
+        .collect()
+}
+
 pub(super) fn drop_inherited_duplicate(
     r: &mut Request,
     parents: &BTreeMap<String, FolderAuth>,
 ) -> bool {
-    let mut path = r.folder.as_str();
-    while !path.is_empty() {
-        if let Some(a) = parents.get(path)
-            && a.scheme != Auth::Inherit
-        {
-            match a.scheme {
-                Auth::Header => {
-                    let count = r.headers.len();
-                    r.headers
-                        .retain(|h| !h.key.trim().eq_ignore_ascii_case(a.key.trim()));
-                    return count != r.headers.len();
-                }
-                Auth::Query => {
-                    let count = r.params.len();
-                    r.params.retain(|p| p.key != a.key);
-                    return count != r.params.len();
-                }
-                _ => return false,
-            }
-        }
-        path = path.rsplit_once('/').map_or("", |(p, _)| p);
+    let mut removed = false;
+    for (scheme, rows) in [(Auth::Header, &mut r.headers), (Auth::Query, &mut r.params)] {
+        let keys = managed_keys(parents, &r.folder, scheme);
+        let count = rows.len();
+        rows.retain(|row| !keys.iter().any(|key| same_key(scheme, &row.key, key)));
+        removed |= count != rows.len();
     }
-    false
+    removed
 }
 
 impl PostmanWalker {
@@ -135,10 +159,16 @@ impl PostmanWalker {
             format!("{parent}/{segment}")
         };
         let mut path = base.clone();
-        let mut n = 2;
-        while self.out.folder_ids.contains_key(&path) {
-            path = format!("{base} ({n})");
-            n += 1;
+        if self.out.folder_ids.contains_key(&path) {
+            // Previously assigned paths never become available during an import.
+            let n = self.next_folder_suffix.entry(base.clone()).or_insert(2);
+            loop {
+                path = format!("{base} ({n})");
+                *n += 1;
+                if !self.out.folder_ids.contains_key(&path) {
+                    break;
+                }
+            }
         }
         if path != base || name != path.rsplit('/').next().unwrap() {
             self.out
@@ -196,29 +226,27 @@ impl PostmanWalker {
             self.out.folder_details.insert(path.clone(), details);
         }
         if let Some(auth) = node.get("auth").filter(|a| !a.is_null()) {
+            let root = path.split('/').next().unwrap_or_default();
             let mut a = self
-                .parse_auth(auth, &safe_label(name))
+                .parse_auth(auth, &safe_label(name), root)
                 .map(|(scheme, key, value)| FolderAuth { scheme, key, value })
                 .unwrap_or_default();
-            let root = path.split('/').next().unwrap_or_default();
             auth_credentials(
                 a.scheme,
                 &a.key,
                 &a.value,
                 self.credential_vars.entry(root.to_string()).or_default(),
             );
-            self.managed.insert(
-                path.clone(),
-                FolderAuth {
-                    scheme: a.scheme,
-                    key: if matches!(a.scheme, Auth::Query | Auth::Header) {
-                        a.key.clone()
-                    } else {
-                        String::new()
+            if matches!(a.scheme, Auth::Query | Auth::Header) {
+                self.managed.insert(
+                    path.clone(),
+                    FolderAuth {
+                        scheme: a.scheme,
+                        key: a.key.clone(),
+                        value: String::new(),
                     },
-                    value: String::new(),
-                },
-            );
+                );
+            }
             if !a.valid() {
                 self.out.warnings.push("A literal or incomplete folder credential was omitted. Authorization is disabled here until reconfigured.".into());
                 a = FolderAuth::default();
@@ -364,9 +392,7 @@ impl<'a> Export<'a> {
         }
         for request in self.requests.get(path).into_iter().flatten() {
             let mut sanitized = sanitize_for_export(request);
-            if sanitized.auth == Auth::Inherit
-                && drop_inherited_duplicate(&mut sanitized, &self.ws.folder_auth)
-            {
+            if drop_inherited_duplicate(&mut sanitized, &self.ws.folder_auth) {
                 sanitized.sync_url();
             }
             let mut item = postman_request_item(&sanitized);
@@ -409,6 +435,91 @@ impl<'a> Export<'a> {
     }
 }
 
+/// Only copy the selected draft or subtree and the settings needed to
+/// reproduce its ancestry. A snapshot can be sent to the example reader
+/// without also copying session secrets, Trash, history or unrelated bodies.
+pub enum ExportScope<'a> {
+    Draft(&'a Request),
+    Folder(&'a str),
+}
+
+impl ExportScope<'_> {
+    pub fn snapshot(self, ws: &Workspace) -> Workspace {
+        fn inside(path: &str, root: &str) -> bool {
+            path == root
+                || path
+                    .strip_prefix(root)
+                    .is_some_and(|tail| tail.starts_with('/'))
+        }
+        let (path, requests, draft) = match self {
+            Self::Draft(r) => (r.folder.as_str(), vec![r.clone()], true),
+            Self::Folder(folder) => (
+                folder,
+                ws.requests
+                    .iter()
+                    .filter(|r| inside(&r.folder, folder))
+                    .cloned()
+                    .collect(),
+                false,
+            ),
+        };
+        let keep = |folder: &str| inside(path, folder) || (!draft && inside(folder, path));
+        let mut selected = Workspace {
+            requests,
+            folders: ws.folders.iter().filter(|p| keep(p)).cloned().collect(),
+            ..Default::default()
+        };
+        for (folder, id) in &ws.folder_ids {
+            if keep(folder) {
+                selected.folder_ids.insert(folder.clone(), id.clone());
+            }
+        }
+        for (folder, auth) in &ws.folder_auth {
+            if keep(folder) {
+                selected.folder_auth.insert(folder.clone(), auth.clone());
+            }
+        }
+        for (folder, details) in &ws.folder_details {
+            if keep(folder) {
+                selected
+                    .folder_details
+                    .insert(folder.clone(), details.clone());
+            }
+        }
+        // The exported subtree may omit the only request that identifies a
+        // collection variable as a credential. Classify before pruning it.
+        let root = path.split('/').next().unwrap_or_default();
+        if let Some(details) = selected.folder_details.get_mut(root)
+            && !details.variables.is_empty()
+        {
+            let mut credentials = BTreeSet::new();
+            for (folder, auth) in &ws.folder_auth {
+                if inside(folder, root) {
+                    auth_credentials(auth.scheme, &auth.key, &auth.value, &mut credentials);
+                }
+            }
+            for r in ws.requests.iter().filter(|r| inside(&r.folder, root)) {
+                record_credentials(r, &ws.folder_auth, &mut credentials);
+            }
+            details
+                .variables
+                .retain(|(key, _)| !secret_name(key, &credentials));
+        }
+        selected
+    }
+}
+
+/// Resolve inherited authentication after removing duplicate managed rows,
+/// including when a draft explicitly opts out of the parent scheme.
+pub fn curl_for_workspace(ws: &Workspace, draft: &Request) -> String {
+    let mut request = draft.clone();
+    if drop_inherited_duplicate(&mut request, &ws.folder_auth) {
+        request.sync_url();
+    }
+    ws.resolve_auth(&mut request);
+    super::curl(&request)
+}
+
 pub fn postman_workspace(ws: &Workspace, root: Option<&str>) -> String {
     postman_with_examples(ws, root, &BTreeMap::new())
 }
@@ -449,7 +560,11 @@ pub fn postman_with_examples(
         export.add(&r.folder);
         export.requests.entry(&r.folder).or_default().push(r);
         let root = r.folder.split('/').next().unwrap_or_default();
-        record_credentials(r, export.credentials.entry(root).or_default());
+        record_credentials(
+            r,
+            &ws.folder_auth,
+            export.credentials.entry(root).or_default(),
+        );
     }
     let single = export
         .folders
