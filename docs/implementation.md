@@ -67,7 +67,10 @@ Run `cargo build --release --locked --bin desktop --bin rune-run` on the target 
 Use the packaging tools from [CI](../.github/workflows/ci.yml). The default output directory is `target/dist/`.
 
 - Apple silicon: Install `dmgbuild==1.6.2` in a Python virtual environment. Run `python3 scripts/package-native.py macos-arm64`.
-  The script checks the app signature in the ZIP and mounted DMG. It also checks the Finder layout and Applications link.
+  The script checks both ARM64 executables in the ZIP, the app signatures, the Finder layout and the Applications link.
+  CI uses `macos-15-intel` to avoid the Apple silicon runner queue. It builds the app and CLI with `--target aarch64-apple-darwin`.
+  It also builds the CLI for Intel. The ZIP contains both CLI architectures in one executable. CI tests the Intel part on the runner.
+  The desktop app still requires Apple silicon.
 - Windows x64 with MSVC: Install Inno Setup 6 and Pillow. Run `python scripts/package-native.py windows-x86_64`.
   CI runs `scripts/check-setup.ps1` on a clean runner to check the installed files, shortcut and uninstall.
 - Linux amd64: Install dpkg-dev, desktop-file-utils and xz-utils. Run `BUILD_DEB=1 scripts/package-linux.sh` and `scripts/check-package.sh <version>`.

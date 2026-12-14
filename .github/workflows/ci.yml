@@ -43,7 +43,8 @@ jobs:
         include:
           - runner: ubuntu-24.04
             platform: linux-x86_64
-          - runner: macos-15
+          # Use the Intel pool when GitHub cannot allocate Apple silicon hosts.
+          - runner: macos-15-intel
             platform: macos-arm64
           - runner: windows-2025
             platform: windows-x86_64
@@ -79,7 +80,14 @@ jobs:
           if (!(Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
             choco install innosetup --version=6.4.3 --yes --no-progress
           }
+      - name: Build for Apple silicon and build the Intel CLI for local checks
+        if: runner.os == 'macOS'
+        run: |
+          rustup target add aarch64-apple-darwin
+          cargo build --release --locked --target aarch64-apple-darwin --bin desktop --bin rune-run
+          cargo build --release --locked --bin rune-run
       - name: Build desktop and CLI
+        if: runner.os != 'macOS'
         run: cargo build --release --locked --bin desktop --bin rune-run
       - name: Build and check the DEB and user-local archive
         if: runner.os == 'Linux'

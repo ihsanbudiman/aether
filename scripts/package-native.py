@@ -127,30 +127,39 @@ def check_windows_update(binary, root):
 
 def package(platform, root):
     target = TARGETS[platform]
-    if f"host: {target}" not in subprocess.check_output(["rustc", "-vV"], text=True).splitlines():
-        raise SystemExit(f"Expected a native {target} Rust toolchain")
+    mac = platform == "macos-arm64"
+    rustc = subprocess.check_output(["rustc", "-vV"], text=True).splitlines()
+    intel_mac = mac and "host: x86_64-apple-darwin" in rustc
+    if not intel_mac and f"host: {target}" not in rustc:
+        raise SystemExit(f"Unexpected Rust host for {platform}")
     metadata = root / "metadata.json"
+    command = ["cargo", "metadata", "--locked", "--format-version", "1", "--filter-platform", target]
+    if intel_mac:
+        command.extend(["--filter-platform", "x86_64-apple-darwin"])
     with metadata.open("wb") as output:
-        subprocess.run(["cargo", "metadata", "--locked", "--format-version", "1",
-                        "--filter-platform", target], stdout=output, check=True)
+        subprocess.run(command, stdout=output, check=True)
     data = json.loads(metadata.read_bytes())
     version = next(p["version"] for p in data["packages"]
                    if p["name"] == "desktop" and p["id"] in data["workspace_members"])
-    build = Path(data["target_directory"]) / "release"
+    target_dir = Path(data["target_directory"])
+    build = (target_dir / target if intel_mac else target_dir) / "release"
     stage = root / f"rune-api-client-{version}-{platform}"
     stage.mkdir()
     run(sys.executable, "scripts/package-licenses.py", metadata, stage / "THIRD_PARTY_LICENSES.txt",
-        f"cargo metadata --locked --filter-platform {target}",
-        datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
-    mac = platform == "macos-arm64"
+        " ".join(command), datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
     cli = "rune-run" if mac else "rune-run.exe"
-    shutil.copy(build / cli, stage / cli)
+    if intel_mac:
+        # Run the extracted CLI on the Intel host without dropping the Apple silicon slice.
+        run("lipo", "-create", build / cli, target_dir / "release" / cli, "-output", stage / cli)
+        run("codesign", "--force", "--sign", "-", stage / cli)
+    else:
+        shutil.copy(build / cli, stage / cli)
     if mac:
         mac_app(stage, build / "desktop", version)
     else:
         shutil.copy(build / "desktop.exe", stage / f"{APP}.exe")
 
-    dist = build.parent / "dist"
+    dist = target_dir / "dist"
     dist.mkdir(parents=True, exist_ok=True)
     # Keep the original folder inside the ZIP for clients released before the rename.
     name = f"Aether-{version}-{platform}"
@@ -158,7 +167,11 @@ def package(platform, root):
     check = root / "check"
     if mac:
         run("ditto", "-x", "-k", archive, check)
-        run("codesign", "--verify", "--strict", check / stage.name / f"{APP}.app")
+        app = check / stage.name / f"{APP}.app"
+        run("lipo", app / "Contents/MacOS" / APP, "-verify_arch", "arm64")
+        architectures = ["arm64", "x86_64"] if intel_mac else ["arm64"]
+        run("lipo", check / stage.name / cli, "-verify_arch", *architectures)
+        run("codesign", "--verify", "--strict", app)
     else:
         shutil.unpack_archive(archive, check)
         if (check / stage.name / f"{APP}.exe").stat().st_size == 0:
