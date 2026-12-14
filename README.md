@@ -73,7 +73,7 @@ Aether starts in **Dark** mode with a blank GET request. On macOS, use **Command
 **New → Local example** opens a draft for `GET http://localhost:3000/users?limit=10`.
 It does not start a server or send the request. Use your own server or change the URL before sending.
 
-**Cancel** stops the client from waiting. The server may already have received the request.
+The response pane shows the elapsed time while a line traces the Aether logo. With reduced motion on, the logo stays still. Choose **Cancel** or press **Esc** to stop waiting. The server may already have received the request.
 
 ### Edit a request
 
@@ -340,15 +340,15 @@ on pull requests and pushes to `main`. The [release workflow](.github/workflows/
 also runs CI on the tagged commit. Only stable tags matching the desktop
 package version can publish. For example, the next patch can use the following steps.
 
-1. Change `version` in `desktop/Cargo.toml` to `0.1.1`. Run
+1. Change `version` in `desktop/Cargo.toml` to `0.1.2`. Run
    `cargo update --offline -p desktop` and confirm only the desktop version
    changed in `Cargo.lock`. Commit both files with the release changes.
-2. Push the tested commit to `main`, then run `git tag v0.1.1` and
-   `git push origin v0.1.1` on that commit.
+2. Push the tested commit to `main`, then run `git tag v0.1.2` and
+   `git push origin v0.1.2` on that commit.
 3. Follow the [release run](https://github.com/ihsanbudiman/aether/actions/workflows/release.yml).
-   GitHub builds on Ubuntu 24.04 x86_64, checks the archive, installation,
-   CLI and uninstall, and publishes the archive, checksum and signed update
-   metadata after all checks pass. Never move a published tag.
+   GitHub checks the Linux archive and the macOS and Windows ZIP files.
+   After all checks pass, it publishes the archives, checksums and signed update metadata for all three platforms.
+   Never move a published tag.
 
 The signing step requires the Ed25519 PEM private key in the repository
 Actions secret `AETHER_RELEASE_KEY`. The public key lives in
