@@ -1,4 +1,5 @@
 """Package and check the macOS and Windows release binaries from the workspace root."""
+import base64
 import hashlib
 import json
 import os
@@ -51,17 +52,24 @@ def mac_dmg(stage, output):
 
     app = stage / f"{APP}.app"
     background = stage.parent / "background.png"
-    run("sips", "-s", "format", "png", "packaging/dmg-background.svg", "--out", background)
+    retina = stage.parent / "background@2x.png"
+    # sips does not load external images from SVG files.
+    svg = stage.parent / "background.svg"
+    template = Path("packaging/dmg-background.svg").read_text()
+    portrait = base64.b64encode(Path("packaging/hermes-dark.png").read_bytes()).decode("ascii")
+    svg.write_text(template.replace("hermes-dark.png", f"data:image/png;base64,{portrait}"))
+    run("sips", "-s", "format", "png", svg, "--out", retina)
+    run("sips", "-Z", "720", retina, "--out", background)
     dmgbuild.build_dmg(str(output), APP, settings={
         "format": "UDZO",
         "files": [str(app)],
         "symlinks": {"Applications": "/Applications"},
         "icon": str(app / "Contents/Resources/Aether.icns"),
         "background": str(background),
-        "window_rect": ((120, 120), (640, 360)),
+        "window_rect": ((120, 120), (720, 360)),
         "icon_size": 104,
         "text_size": 14,
-        "icon_locations": {app.name: (160, 174), "Applications": (480, 174)},
+        "icon_locations": {app.name: (108, 171), "Applications": (328, 171)},
     })
     mount = stage.parent / "mounted"
     mount.mkdir()
@@ -70,7 +78,7 @@ def mac_dmg(stage, output):
         run("codesign", "--verify", "--strict", mount / app.name)
         if (mount / "Applications").readlink() != Path("/Applications"):
             raise SystemExit("Wrong DMG install destination")
-        if not (mount / ".DS_Store").is_file() or not (mount / ".background.png").is_file():
+        if not (mount / ".DS_Store").is_file() or not (mount / ".background.tiff").is_file():
             raise SystemExit("Missing DMG layout")
     finally:
         run("hdiutil", "detach", mount)
