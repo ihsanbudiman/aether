@@ -22,37 +22,37 @@ pub(crate) use key_hint;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Tone(u32, u32);
 
-pub const INK: Tone = Tone(0xf4f4f5, 0x151e32);
-pub const SOFT: Tone = Tone(0xdedee2, 0x2b3952);
-pub const MUT: Tone = Tone(0xbcbcc4, 0x42506a);
-pub const DIM: Tone = Tone(0xa7a7b1, 0x4e5c74);
-pub const GREEN: Tone = Tone(0x98c5ab, 0x006345);
-pub const GOLD: Tone = Tone(0xd9bd8b, 0x794d00);
+pub const INK: Tone = Tone(0xe3e4e6, 0x151e32);
+pub const SOFT: Tone = Tone(0xc1c3c7, 0x2b3952);
+pub const MUT: Tone = Tone(0xafb2b8, 0x42506a);
+pub const DIM: Tone = Tone(0x9c9fa6, 0x4e5c74);
+pub const GREEN: Tone = Tone(0x91bba3, 0x006345);
+pub const GOLD: Tone = Tone(0xcdb182, 0x794d00);
 pub const FOLDER: Tone = Tone(MUT.0, GOLD.1);
 pub const WARNING: Tone = Tone(0xe6b291, 0x933816);
 pub const WARNING_HOVER: Tone = Tone(0xf5c9ad, 0x762807);
 pub const RED: Tone = Tone(0xe59a9f, 0xa3242d);
 pub const VAR: Tone = Tone(0xdcc7a3, 0x674800);
 
-pub const CANVAS: Tone = Tone(0x0e0e10, 0xfafbfd);
-pub const EDITOR: Tone = Tone(0x18181b, 0xffffff);
-pub const CHROME: Tone = Tone(0x09090b, 0xf0f3f9);
-pub const NAV_SURFACE: Tone = Tone(0x131315, 0xf6f8fc);
-pub const WELL: Tone = Tone(0x101012, 0xf9fbfe);
-pub const FIELD: Tone = Tone(0x18181b, 0xffffff);
-pub const RAISED: Tone = Tone(0x222225, 0xf0f4fa);
-pub const HOVER: Tone = Tone(0x2e2e33, 0xe6ecf6);
-pub const ROW_SELECTED: Tone = Tone(0x303034, 0xdfeaff);
-pub const SEGMENT: Tone = Tone(0x393942, 0xdce7fa);
-pub const LINE: Tone = Tone(0x28282c, 0xe5eaf1);
-pub const EDGE: Tone = Tone(0x333338, 0xd6deeb);
-pub const OUTLINE: Tone = Tone(0x424249, 0xc2cdde);
-pub const FIELD_EDGE: Tone = Tone(0x75757f, 0x8593aa);
-pub const FOCUS: Tone = Tone(0xcdcdd2, 0x3455b4);
-pub const SELECTION: Tone = Tone(0x505056, 0xc9ddff);
-pub const PRIMARY: Tone = Tone(0xe4e4e7, 0x234dbe);
-pub const PRIMARY_HOVER: Tone = Tone(0xffffff, 0x193ea4);
-pub const ON_PRIMARY: Tone = Tone(0x141416, 0xffffff);
+pub const CANVAS: Tone = Tone(0x202124, 0xfafbfd);
+pub const EDITOR: Tone = Tone(0x27282b, 0xffffff);
+pub const CHROME: Tone = Tone(0x1c1d20, 0xf0f3f9);
+pub const NAV_SURFACE: Tone = Tone(0x222326, 0xf6f8fc);
+pub const WELL: Tone = Tone(0x1e1f22, 0xf9fbfe);
+pub const FIELD: Tone = Tone(0x252629, 0xffffff);
+pub const RAISED: Tone = Tone(0x2d2e31, 0xf0f4fa);
+pub const HOVER: Tone = Tone(0x303134, 0xe6ecf6);
+pub const ROW_SELECTED: Tone = Tone(0x343639, 0xdfeaff);
+pub const SEGMENT: Tone = Tone(0x414348, 0xdce7fa);
+pub const LINE: Tone = Tone(0x333438, 0xe5eaf1);
+pub const EDGE: Tone = Tone(0x3b3d40, 0xd6deeb);
+pub const OUTLINE: Tone = Tone(0x494b50, 0xc2cdde);
+pub const FIELD_EDGE: Tone = Tone(0x7d7f85, 0x8593aa);
+pub const FOCUS: Tone = Tone(0xb8bcc3, 0x3455b4);
+pub const SELECTION: Tone = Tone(0x4b4d53, 0xc9ddff);
+pub const PRIMARY: Tone = Tone(0xcdd0d5, 0x234dbe);
+pub const PRIMARY_HOVER: Tone = Tone(0xe3e4e6, 0x193ea4);
+pub const ON_PRIMARY: Tone = Tone(0x202124, 0xffffff);
 pub const CHECKED: Tone = PRIMARY;
 pub const SHADOW: Tone = Tone(0x000000, 0x323945);
 
@@ -64,14 +64,19 @@ pub const DANGER_BG: Tone = Tone(0x79373f, 0xa32627);
 pub const DANGER_EDGE: Tone = Tone(0xaa6068, 0x811c21);
 pub const ON_DANGER: Tone = Tone(0xfff1f2, 0xffffff);
 
-const PUT: Tone = Tone(0xdba68e, 0x873e08);
-const PATCH: Tone = Tone(0xc2acd9, 0x8d2958);
-const HEAD: Tone = Tone(0xb4c69e, 0x405e1c);
-const OPTIONS: Tone = Tone(0x9ebed4, 0x913d09);
-const JSON_KEY: Tone = Tone(0xbdc6da, 0x214796);
-const JSON_STRING: Tone = Tone(0xa7cdb6, 0x006345);
-const JSON_NUMBER: Tone = Tone(0xd9bd8b, 0x804300);
-const JSON_LITERAL: Tone = Tone(0xc2acd9, 0x912250);
+// Stronger method colors in Dark must not change status and environment indicators.
+const GET: Tone = Tone(0x65e79c, GREEN.1);
+const POST: Tone = Tone(0xeeb962, GOLD.1);
+const PUT: Tone = Tone(0xf29d77, 0x873e08);
+const PATCH: Tone = Tone(0xc193f2, 0x8d2958);
+const DELETE: Tone = Tone(0xf68990, RED.1);
+const HEAD: Tone = Tone(0xb8eb79, 0x405e1c);
+const OPTIONS: Tone = Tone(0x82c3f0, 0x913d09);
+pub const JSON_INPUT: Tone = Tone(SOFT.0, INK.1);
+const JSON_KEY: Tone = Tone(0x92b6ee, 0x214796);
+const JSON_STRING: Tone = Tone(0x60d994, 0x006345);
+const JSON_NUMBER: Tone = Tone(0xeeb962, 0x804300);
+const JSON_LITERAL: Tone = Tone(0xbb87f3, 0x912250);
 
 thread_local! {
     static DARK: Cell<bool> = const { Cell::new(true) };
@@ -116,6 +121,15 @@ fn make_kit(dark: bool) -> rune_kit::Kit {
     c.text_accent = paint(PRIMARY);
     c.icon_accent = paint(PRIMARY);
     c.border_focus = paint(PRIMARY);
+    if dark {
+        c.bg_base = paint(FIELD);
+        c.layer_02 = paint(RAISED);
+        kit.ty.ui.weight = 400.;
+        kit.ty.ui_compact.weight = 400.;
+        kit.ty.small.weight = 400.;
+        kit.ty.ui_medium.weight = 500.;
+        kit.ty.small_medium.weight = 500.;
+    }
     kit
 }
 
@@ -147,11 +161,11 @@ pub fn switch<S: 'static>(name: &str, on: bool, change: impl Fn(&mut S) + 'stati
 
 pub fn method_color(method: &str) -> Tone {
     match method {
-        "GET" => GREEN,
-        "POST" => GOLD,
+        "GET" => GET,
+        "POST" => POST,
         "PUT" => PUT,
         "PATCH" => PATCH,
-        "DELETE" => RED,
+        "DELETE" => DELETE,
         "HEAD" => HEAD,
         "OPTIONS" => OPTIONS,
         _ => SOFT,
@@ -170,10 +184,21 @@ pub fn bold(s: &str, size: f32, color: Tone) -> El {
     caption(s, size, 550., color)
 }
 
+/// Dark uses regular text for labels and buttons, and medium for emphasis.
+pub fn ui_weight(weight: f32) -> f32 {
+    if !DARK.get() {
+        weight
+    } else if weight > 500. {
+        500.
+    } else {
+        400.
+    }
+}
+
 pub fn caption(s: &str, size: f32, weight: f32, color: Tone) -> El {
     let style = TextStyle {
         size,
-        weight,
+        weight: ui_weight(weight),
         tracking: -0.06,
         line_height: (size * 1.4).round(),
         features: "'tnum' 1",
@@ -386,6 +411,22 @@ mod tests {
     }
 
     #[test]
+    fn dark_labels_and_menus_use_regular_text_until_emphasized() {
+        with_appearance(true, || {
+            let ty = neutral_kit().ty;
+            assert_eq!(ui_weight(450.), 400.);
+            assert_eq!(ui_weight(500.), 400.);
+            assert_eq!(ui_weight(600.), 500.);
+            assert_eq!(ty.ui_compact.weight, ui_weight(450.));
+            assert_eq!(ty.ui_medium.weight, ui_weight(600.));
+        });
+        with_appearance(false, || {
+            assert_eq!(ui_weight(450.), 450.);
+            assert_eq!(ui_weight(600.), 600.);
+        });
+    }
+
+    #[test]
     fn text_contrast_on_workspace_surfaces() {
         fn luminance(hex: u32) -> f64 {
             let linear = |shift: u32| {
@@ -397,6 +438,10 @@ mod tests {
                 }
             };
             0.2126 * linear(16) + 0.7152 * linear(8) + 0.0722 * linear(0)
+        }
+        // Dark JSON should stand out by hue, not by outshining the response text.
+        for token in [JSON_INPUT, JSON_KEY, JSON_STRING, JSON_NUMBER, JSON_LITERAL] {
+            assert!(luminance(token.0) <= luminance(SOFT.0), "{token:?}");
         }
         for dark in [true, false] {
             let check = |fg: Tone, bg: Tone| {
@@ -416,15 +461,15 @@ mod tests {
                 WARNING,
                 RED,
                 VAR,
-                PUT,
-                PATCH,
-                HEAD,
-                OPTIONS,
+                JSON_INPUT,
                 JSON_KEY,
                 JSON_STRING,
                 JSON_NUMBER,
                 JSON_LITERAL,
-            ] {
+            ]
+            .into_iter()
+            .chain(model::METHODS.map(method_color))
+            {
                 for bg in [
                     CANVAS,
                     EDITOR,

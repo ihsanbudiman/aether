@@ -4,7 +4,7 @@ Scope: the real Linux desktop client. Leave the design demo, CLI, request settin
 
 ## Implementation and test status
 
-Implemented in the desktop client, including an immediate selector in Settings as well as the workspace menu and command palette. Dark uses near-black and charcoal surfaces, soft white for actions and active tabs, and muted colors for HTTP methods, status and syntax.
+Implemented in the desktop client, including an immediate selector in Settings as well as the workspace menu and command palette. Dark uses charcoal surfaces and soft gray text. Labels use regular weight (400). Headings and selected requests use medium weight (500). HTTP methods, status and syntax keep distinct colors.
 
 - `scripts/test.sh --ui --keyring` passed, including the complete native smoke sequence in both themes. This covers startup and restart, desktop fallback without a portal, pending HTTP cancellation across a switch, and the existing compact and full-size workflows.
 - `python3 scripts/check-appearance.py` passed on a private bus with simulated XDG settings, including the Settings, workspace menu and Ctrl+K controls.

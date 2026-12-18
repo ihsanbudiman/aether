@@ -49,7 +49,12 @@ pub(crate) fn verb(method: &str) -> El {
     let method = method.trim();
     let method = if method.is_empty() { "GET" } else { method };
     let color = method_color(method);
-    mono(method, 11., color).font(TextStyle::new(11., 600.).mono().lh(13.).tracking(0.08))
+    mono(method, 11., color).font(
+        TextStyle::new(11., ui_weight(600.))
+            .mono()
+            .lh(13.)
+            .tracking(0.08),
+    )
 }
 
 fn method_of(request: &model::Request) -> String {

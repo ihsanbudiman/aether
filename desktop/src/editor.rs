@@ -284,7 +284,7 @@ fn picker(s: &State, key: &'static str, options: &[&str], current: &str) -> Sele
 fn method(s: &State, overlays: &mut Vec<El>) -> El {
     let method = &s.tab().request.method;
     let mut kit = crate::ui::neutral_kit().clone();
-    kit.ty.ui_medium = TextStyle::new(12., 600.);
+    kit.ty.ui_medium = TextStyle::new(12., ui_weight(600.));
     kit.c.text_base = rgb(method_color(method));
     // Keep a custom verb in the list so the closed trigger can show it.
     let mut options: Vec<&str> = METHODS.to_vec();
@@ -404,7 +404,7 @@ fn url(s: &State, missing: &[String], overlays: &mut Vec<El>, compact: bool) -> 
             s.fields.url_choice = Some(0);
         },
     )
-    .font(TextStyle::new(13., 450.).lh(fields::LINE_HEIGHT))
+    .font(TextStyle::new(13., ui_weight(450.)).lh(fields::LINE_HEIGHT))
     .autofocus()
     .select_all_on_focus(true)
     .text_highlights(highlights(value, missing))
@@ -1408,6 +1408,9 @@ fn body_text(
         .radius(6.)
         .border(1., rgb(EDGE))
         .focus_within_ring(1., -1., rgb(PRIMARY));
+    if highlight_syntax {
+        input = input.color(rgb(JSON_INPUT));
+    }
     // Keep large pastes editable without rebuilding thousands of decorations
     // on every caret movement. Formatting and template resolution still work.
     if value.len() <= 32 * 1024 {
@@ -1792,6 +1795,7 @@ fn graphql_body(s: &State, missing: &[String]) -> El {
     .px(9.)
     .py(6.)
     .fill(rgb(WELL))
+    .color(rgb(JSON_INPUT))
     .radius(6.)
     .border(1., rgb(EDGE))
     .focus_within_ring(1., -1., rgb(PRIMARY));

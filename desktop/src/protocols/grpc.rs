@@ -458,6 +458,7 @@ fn message(app: &App, s: &State, editor_height: f32) -> El {
     );
     editor = editor
         .min_h(editor_height.max(80.))
+        .color(rgb(JSON_INPUT))
         .px(8.)
         .py(6.)
         .fill(rgb(WELL))

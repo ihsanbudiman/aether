@@ -18,6 +18,8 @@ Aether is a native, local API client. The [December QA report](qa-2026-12-14.md)
 
 ## Appearance
 
+On macOS, Aether uses antialiasing without extra stroke thickness in both themes. In Dark mode, HTTP method labels and JSON syntax use stronger colors than the status indicators. JSON editors and response views use the same gray for punctuation. No JSON syntax color is brighter than the surrounding text.
+
 On macOS, the toolbar uses Rune’s title bar inset to clear the native window controls and reclaims that space in full screen. Search collapses to a magnifying glass when the available width falls below 720 points. The desktop layout test checks the logo, sidebar toggle and Settings button at four window widths with and without the inset.
 
 The [desktop design review](design-review/README.md) maps the interaction changes to the RPDC principles and includes matched screenshots. The native smoke test checks that the local example opens without sending at 1440 × 900 and 760 × 540, and that an immediate Undo restores the saved request with its original ID. A separate sidebar fixture checks that a single click on a folder name opens settings without expanding it and that nested arrows toggle their own children without changing tabs.

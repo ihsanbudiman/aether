@@ -393,7 +393,10 @@ fn main() {
         .unwrap_or_default();
     let app = spec.with_init(move || State::start(choice, initialize));
     #[cfg(target_os = "macos")]
-    let app = app.titlebar(rune::Titlebar::new(navigation::TOOLBAR_HEIGHT));
+    // Keep antialiasing without the extra stroke thickness of macOS font smoothing.
+    let app = app
+        .titlebar(rune::Titlebar::new(navigation::TOOLBAR_HEIGHT))
+        .font_smoothing(rune::FontSmoothing::Off);
     app.color_scheme(choice.native())
         .on_key_capture(keys)
         .on_close_request(|s, _| {
