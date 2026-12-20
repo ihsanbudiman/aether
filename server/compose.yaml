@@ -1,0 +1,41 @@
+# Self-hosted team server behind an HTTPS reverse proxy (Caddy, Nginx, Traefik).
+services:
+  db:
+    image: postgres:17-bookworm
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: aether
+      POSTGRES_DB: aether
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    networks: [database]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U aether -d aether"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  server:
+    image: ${AETHER_IMAGE:-ghcr.io/ihsanbudiman/aether-server:latest}
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      AETHER_PUBLIC_URL: ${AETHER_PUBLIC_URL:?Set AETHER_PUBLIC_URL to your HTTPS URL}
+      AETHER_SERVER_NAME: ${AETHER_SERVER_NAME:-Aether}
+      DATABASE_URL: postgresql://aether:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@db:5432/aether
+    networks: [default, database]
+    ports:
+      - "127.0.0.1:${AETHER_PORT:-8080}:8080"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+networks:
+  database:
+    internal: true
+
+volumes:
+  postgres-data:

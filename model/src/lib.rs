@@ -2,6 +2,7 @@
 pub mod automation;
 pub mod csv;
 pub mod dataset;
+pub mod sharing;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 

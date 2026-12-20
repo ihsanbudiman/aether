@@ -249,7 +249,7 @@ impl State {
         self.output_view = Output::Response;
         self.push_entry(Output::Response, err, true);
     }
-    fn stop(&mut self, status: &str) {
+    pub(crate) fn stop(&mut self, status: &str) {
         self.elapsed = self.worker.take().map(|worker| worker.elapsed());
         self.ready = false;
         self.status = status.into();
@@ -414,7 +414,16 @@ pub fn confirm(app: &mut App, discover: bool) {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn start_for_test(app: &mut App, discover: bool) {
+    start(app, discover);
+}
+
 fn launch(app: &mut App, discover: bool, approved: Option<&str>) {
+    let target = app.tab().draft();
+    if !app.allow_team_send(&[&target]) {
+        return;
+    }
     let vars = app.ws.vars_for(context(app));
     let s = session(app);
     // Confirm the actual destination, including after edits, moves and variable changes.
@@ -570,11 +579,24 @@ fn control(el: El, title: &str, action: impl Fn(&mut App) + 'static) -> El {
 }
 fn top(s: &App, state: &State) -> El {
     let running = state.worker.is_some();
-    let mut bar = line(10.)
-        .h(38.)
-        .child(icon("socket", 16., MUT))
-        .child(bold("WebSocket", 13., INK))
-        .child(secondary("Save", App::save).help(key_hint!("Save definition  ", "S")));
+    let mut bar =
+        line(10.)
+            .h(38.)
+            .child(icon("socket", 16., MUT))
+            .child(bold("WebSocket", 13., INK));
+    bar = bar.child(if s.is_viewer() {
+        line(4.)
+            .h(26.)
+            .px(8.)
+            .radius(5.)
+            .fill(rgb(WELL))
+            .border(1., rgb(EDGE))
+            .key("viewer-readonly")
+            .child(caption("Read-only", 12., 500., MUT))
+            .help("Viewer access — edit locally and send requests freely")
+    } else {
+        secondary("Save", App::save).help(key_hint!("Save definition  ", "S"))
+    });
     let parent =
         s.ws.inherited_auth(context(s))
             .filter(|(_, auth)| matches!(auth.scheme, Auth::Bearer | Auth::Basic | Auth::Header));

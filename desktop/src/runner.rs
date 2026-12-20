@@ -893,16 +893,20 @@ fn start_checked(s: &mut State, confirmed: bool) {
             return;
         }
     };
-    let selected: Vec<_> = candidates_for(s, &s.runner.target)
+    let selected: Vec<(Request, bool)> = candidates_for(s, &s.runner.target)
         .into_iter()
         .filter(|candidate| s.runner.enabled.contains(&candidate.request.id))
+        .map(|candidate| (candidate.request.clone(), candidate.unsaved))
         .collect();
     if selected.is_empty() {
         s.runner.error = "Select at least one request to run.".into();
         return;
     }
-    if selected.iter().any(|candidate| candidate.unsaved) && !crate::editor::valid_graphql(s.tab())
-    {
+    let targets: Vec<&Request> = selected.iter().map(|(request, _)| request).collect();
+    if !s.allow_team_send(&targets) {
+        return;
+    }
+    if selected.iter().any(|(_, unsaved)| *unsaved) && !crate::editor::valid_graphql(s.tab()) {
         s.runner.error = "Fix GraphQL variables before running.".into();
         return;
     }
@@ -919,7 +923,7 @@ fn start_checked(s: &mut State, confirmed: bool) {
         && s.production()
         && selected
             .iter()
-            .any(|p| crate::state::mutating(&method_of(p.request)))
+            .any(|(request, _)| crate::state::mutating(&method_of(request)))
     {
         s.show(crate::Dialog::ProductionRun(planned));
         return;
@@ -929,20 +933,20 @@ fn start_checked(s: &mut State, confirmed: bool) {
     let ws = &s.ws;
     let mut scopes = BTreeMap::new();
     let mut prepared = Vec::with_capacity(selected.len());
-    for candidate in selected {
-        let mut request = candidate.request.clone();
+    for (saved_request, _) in selected {
+        let mut request = saved_request;
         ws.resolve_auth(&mut request);
         request.method = method_of(&request);
         request.url = request.url.trim().to_owned();
-        let root = candidate
-            .request
+        let root = request
             .folder
             .split('/')
             .next()
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .to_owned();
         let vars = scopes
-            .entry(root)
-            .or_insert_with(|| Arc::new(ws.vars_for(root)));
+            .entry(root.clone())
+            .or_insert_with(|| Arc::new(ws.vars_for(&root)));
         prepared.push(Prepared {
             scripts: ws.scripts(&request.folder),
             credential: crate::oauth::Binding::resolve(s, &request),

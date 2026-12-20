@@ -63,7 +63,19 @@ fn heading(app: &App, s: &State, narrow: bool) -> El {
         );
     }
     bar = bar.child(spacer());
-    bar = bar.child(secondary("Save", App::save).help(key_hint!("Save definition  ", "S")));
+    bar = bar.child(if app.is_viewer() {
+        line(4.)
+            .h(26.)
+            .px(8.)
+            .radius(5.)
+            .fill(rgb(WELL))
+            .border(1., rgb(EDGE))
+            .key("viewer-readonly")
+            .child(caption("Read-only", 12., 500., MUT))
+            .help("Viewer access — edit locally and send requests freely")
+    } else {
+        secondary("Save", App::save).help(key_hint!("Save definition  ", "S"))
+    });
     if !narrow {
         bar = bar.child(divider());
     }

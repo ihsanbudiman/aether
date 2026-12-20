@@ -89,6 +89,36 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
 fn workspace_view(s: &State, cx: &mut Cx<State>, system_dark: bool) -> El {
     cx.keyboard_focus_only();
     cx.press_cursor(Cursor::Pointer);
+    if s.team_blocked() {
+        let mut locked = col().w_full().h_full().fill(rgb(CANVAS)).center().gap(14.);
+        if matches!(s.dialog, Dialog::UnsavedSecrets(_))
+            && let Some(panel) = dialogs::panel(s, &mut Vec::new())
+        {
+            return locked.child(panel);
+        }
+        let dirty = s.configs.iter().any(|c| c.dirty(&s.ws));
+        let action = if dirty {
+            "Discard folder edits and return to Personal"
+        } else {
+            "Return to Personal"
+        };
+        locked = locked.children([
+            bold("Workspace access has ended",16.,INK),
+            dialogs::hint("Your request drafts stay on this device. Ask the admin for access, then reconnect from Personal."),
+            dialogs::secondary(action,|s|{
+                s.configs.clear();
+                s.active_config = None;
+                s.switch_workspace(storage::DEFAULT_WORKSPACE);
+            }),
+            dialogs::hint(&s.notice),
+        ]);
+        if !s.storage_error.is_empty() {
+            locked = locked
+                .child(dialogs::hint(&s.storage_error))
+                .child(dialogs::secondary("Retry", State::retry_storage));
+        }
+        return locked;
+    }
     let (w, h) = cx.window_size();
     let wide = w >= 980.;
     let rail_width = 38.;
@@ -287,7 +317,7 @@ fn workspace_view(s: &State, cx: &mut Cx<State>, system_dark: bool) -> El {
 }
 
 fn keys(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if s.workspace_progress().is_some() {
+    if s.workspace_progress().is_some() || s.team_blocked() {
         return true;
     }
     if s.dialog == Dialog::Schema && matches!(ev.key, Key::Up | Key::Down | Key::Enter) {

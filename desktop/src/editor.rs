@@ -143,12 +143,32 @@ fn breadcrumb(s: &State, narrow: bool, overlays: &mut Vec<El>) -> El {
         "Export request",
         |s| s.export_postman_request(),
     );
-    let save = button("Save", (!narrow).then_some("save"))
-        .key("save")
-        .help(key_hint!("Save request  ", "S"))
-        .hover_fill(rgb(RAISED));
+    let save = if s.is_viewer() {
+        line(4.)
+            .h(26.)
+            .px(8.)
+            .radius(5.)
+            .fill(rgb(WELL))
+            .border(1., rgb(EDGE))
+            .key("viewer-readonly")
+            .child(caption("Read-only", 12., 500., MUT))
+            .help("Viewer access — edit locally and send requests freely")
+    } else {
+        click(
+            button("Save", (!narrow).then_some("save"))
+                .key("save")
+                .help(if s.is_linked() {
+                    key_hint!("Save and sync  ", "S")
+                } else {
+                    key_hint!("Save request  ", "S")
+                })
+                .hover_fill(rgb(RAISED)),
+            "Save request",
+            |s| s.save(),
+        )
+    };
     let maximized = s.tab().pane == crate::state::Pane::Request;
-    let label = if maximized {
+    let expand_label = if maximized {
         "Restore split view  Esc"
     } else {
         "Expand request editor"
@@ -160,13 +180,13 @@ fn breadcrumb(s: &State, narrow: bool, overlays: &mut Vec<El>) -> El {
             .radius(5.)
             .hover_fill(rgb(HOVER))
             .key("expand-request")
-            .help(label)
+            .help(expand_label)
             .child(icon("expand", 15., MUT))
             .children(
                 (!narrow || maximized)
                     .then(|| bold(if maximized { "Restore" } else { "Expand" }, 13., SOFT)),
             ),
-        label,
+        expand_label,
         move |s| {
             s.tab_mut().pane = if maximized {
                 crate::state::Pane::Split
@@ -175,13 +195,29 @@ fn breadcrumb(s: &State, narrow: bool, overlays: &mut Vec<El>) -> El {
             };
         },
     );
-    line(if narrow { 6. } else { 10. }).h(34.).children([
-        path,
-        expand,
-        click(save, "Save request", |s| s.save()),
-        export,
-        more,
-    ])
+    let reload = s.tab().outdated.then(|| {
+        click(
+            line(4.)
+                .h(26.)
+                .px(8.)
+                .radius(5.)
+                .fill(rgb(WELL))
+                .border(1., rgb(WARNING))
+                .key("reload-latest")
+                .child(label("Reload latest", 12., WARNING))
+                .help("Pull the latest version from the server"),
+            "Reload latest",
+            |s| s.reload_latest(),
+        )
+    });
+    let mut controls = vec![path, expand];
+    if let Some(reload) = reload {
+        controls.push(reload);
+    }
+    controls.extend([save, export, more]);
+    line(if narrow { 6. } else { 10. })
+        .h(34.)
+        .children(controls)
 }
 
 fn action(s: &State, blocked: bool, overlays: &mut Vec<El>) -> El {

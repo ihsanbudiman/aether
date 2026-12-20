@@ -43,6 +43,9 @@ enum Pending {
     ),
 }
 impl Explorer {
+    pub(crate) fn is_pending(&self) -> bool {
+        self.pending.is_some()
+    }
     pub fn cancel(&mut self) {
         match self.pending.take() {
             Some(Pending::Auth(flag, _)) => flag.store(true, Ordering::SeqCst),
@@ -292,6 +295,10 @@ pub fn open(s: &mut State) {
     e.error.clear();
 }
 pub fn fetch(s: &mut State, confirmed: bool) {
+    let target = s.tab().request.clone();
+    if !s.allow_team_send(&[&target]) {
+        return;
+    }
     if !confirmed && s.production() {
         s.show(Dialog::ProductionSchema);
         return;
@@ -320,6 +327,10 @@ pub fn fetch(s: &mut State, confirmed: bool) {
     }
 }
 fn send(s: &mut State) {
+    let target = s.tab().request.clone();
+    if !s.allow_team_send(&[&target]) {
+        return;
+    }
     let (r, vars, key) = snapshot(s);
     let Some(client) = &s.network else {
         s.tab_mut().schema.error = "HTTP client unavailable.".into();
@@ -383,6 +394,20 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         tx.wake_at(now + 0.05);
     }
     changed
+}
+#[cfg(test)]
+pub(crate) fn complete_auth_for_test(s: &mut State, result: Result<String, String>) {
+    let (tx, rx) = mpsc::channel();
+    let flag = Arc::new(AtomicBool::new(false));
+    s.tab_mut().schema.pending = Some(Pending::Auth(flag, rx));
+    let _ = tx.send(result);
+    update(s);
+}
+#[cfg(test)]
+pub(crate) fn hold_pending_for_test(s: &mut State) {
+    let (tx, rx) = mpsc::channel::<Result<String, String>>();
+    drop(tx);
+    s.tab_mut().schema.pending = Some(Pending::Auth(Arc::new(AtomicBool::new(false)), rx));
 }
 #[cfg(test)]
 mod tests;

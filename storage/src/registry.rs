@@ -7,7 +7,8 @@
 //! names; losing it never loses a workspace, because directories found on
 //! disk are listed again.
 
-use crate::{Store, data_dir};
+use crate::{Store, data_dir, database_path, db_error, read_sync_state, schema_version};
+use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
@@ -22,6 +23,8 @@ const DEFAULT_NAME: &str = "Personal workspace";
 const REGISTRY: &str = "workspaces.json";
 const SUBDIR: &str = "workspaces";
 const NAME_LIMIT: usize = 60;
+// If a database is missing, never open a known link as a new local workspace.
+const LINK_PREFIX: &str = "linked-";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkspaceInfo {
@@ -97,6 +100,22 @@ impl Registry {
     }
 
     fn load_in(root: &Path) -> Self {
+        let mut registry = Self::index_in(root);
+        for info in &mut registry.workspaces {
+            // The list is a cache. A rename can arrive while another workspace
+            // is active, or a damaged index can contain a stale name.
+            if let Ok(Some(raw)) = state_in(root, &info.id)
+                && let Ok(value) = serde_json::from_str::<Value>(&raw)
+                && let Some(name) = value["name"].as_str()
+                && valid_link_name(name)
+            {
+                name.clone_into(&mut info.name);
+            }
+        }
+        registry
+    }
+
+    fn index_in(root: &Path) -> Self {
         let mut registry = Self::default();
         let parsed = fs::read(root.join(REGISTRY))
             .ok()
@@ -106,7 +125,11 @@ impl Registry {
                 let (Some(id), Some(name)) = (entry["id"].as_str(), entry["name"].as_str()) else {
                     continue;
                 };
-                let Ok(name) = workspace_name(name) else {
+                let name = if id.starts_with(LINK_PREFIX) && valid_link_name(name) {
+                    name.to_owned()
+                } else if let Ok(name) = workspace_name(name) {
+                    name
+                } else {
                     continue;
                 };
                 if id == DEFAULT_WORKSPACE {
@@ -186,16 +209,118 @@ impl Registry {
         Ok(())
     }
 
-    fn check_unique(&self, name: &str, except: &str) -> Result<(), String> {
-        if self
-            .workspaces
-            .iter()
-            .any(|w| w.id != except && w.name.to_lowercase() == name.to_lowercase())
-        {
-            return Err(format!("A workspace named \"{name}\" already exists."));
+    fn check_unique(&self, root: &Path, name: &str, except: &str) -> Result<(), String> {
+        for w in &self.workspaces {
+            if w.id != except
+                && w.name.to_lowercase() == name.to_lowercase()
+                && state_in(root, &w.id)?.is_none()
+            {
+                return Err(format!("A workspace named \"{name}\" already exists."));
+            }
         }
         Ok(())
     }
+}
+
+fn valid_link_name(name: &str) -> bool {
+    !name.trim().is_empty() && name.chars().count() <= 256 && !name.contains(char::is_control)
+}
+
+// A read-only connection does not compete for workspace.lock, even for the
+// active workspace. It must never create a file or migrate an older database.
+fn state_in(root: &Path, id: &str) -> Result<Option<String>, String> {
+    let path = database_path(&dir_in(root, id)?);
+    let state = if path
+        .try_exists()
+        .map_err(|e| format!("Cannot inspect workspace: {e}"))?
+    {
+        let db = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(db_error)?;
+        match schema_version(&db)? {
+            0..=2 => None,
+            3 => read_sync_state(&db)?,
+            _ => return Err("Unsupported workspace database version.".into()),
+        }
+    } else {
+        None
+    };
+    if id.starts_with(LINK_PREFIX) && state.is_none() {
+        return Err("Missing workspace link. Check the local copy before opening it.".into());
+    }
+    Ok(state)
+}
+
+fn link_key(state: &Value) -> Result<[&str; 4], String> {
+    let field = |key: &str| {
+        state[key]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| "Invalid workspace link identity.".to_owned())
+    };
+    Ok([
+        field("origin")?,
+        field("instance_id")?,
+        field("member_id")?,
+        field("workspace_id")?,
+    ])
+}
+
+/// Read a single link so a damaged database cannot stop other accounts from syncing.
+pub fn workspace_link(id: &str) -> Result<Option<String>, String> {
+    state_in(&data_dir()?, id)
+}
+
+fn linked_states_in(root: &Path, registry: &Registry) -> Result<Vec<(String, String)>, String> {
+    let mut out = Vec::new();
+    for info in &registry.workspaces {
+        if let Some(state) = state_in(root, &info.id)? {
+            out.push((info.id.clone(), state));
+        }
+    }
+    Ok(out)
+}
+
+pub fn create_linked_workspace(
+    name: &str,
+    workspace: &model::Workspace,
+    state: &str,
+) -> Result<WorkspaceInfo, String> {
+    create_linked_in(&data_dir()?, name, workspace, state)
+}
+
+fn create_linked_in(
+    root: &Path,
+    name: &str,
+    workspace: &model::Workspace,
+    state: &str,
+) -> Result<WorkspaceInfo, String> {
+    let value: Value = serde_json::from_str(state).map_err(|_| "Invalid workspace link.")?;
+    let key = link_key(&value)?;
+    if !valid_link_name(name) || value["name"].as_str() != Some(name) {
+        return Err("Invalid shared workspace name.".into());
+    }
+    let _lock = lock_registry(root, Duration::from_secs(1))?;
+    let mut registry = Registry::index_in(root);
+    for (_, raw) in linked_states_in(root, &registry)? {
+        let saved: Value =
+            serde_json::from_str(&raw).map_err(|_| "Cannot check existing workspace links.")?;
+        if link_key(&saved)? == key {
+            return Err("This shared workspace is already added.".into());
+        }
+    }
+    let info = WorkspaceInfo {
+        id: format!("{LINK_PREFIX}{}", model::id()),
+        name: name.into(),
+    };
+    registry.workspaces.push(info.clone());
+    initialize(root, &info.id, |mut store| {
+        store.commit_sync(workspace, &[], &[], state)?;
+        registry.save_in(root)
+    })?;
+    Ok(info)
 }
 
 // The registry itself is replaced by rename. Lock a stable sibling for the
@@ -229,9 +354,12 @@ fn lock_registry(root: &Path, timeout: Duration) -> Result<crate::WriterLock, St
 
 pub(super) fn lock_member(root: &Path, id: &str) -> Result<(crate::WriterLock, Registry), String> {
     let lock = lock_registry(root, Duration::from_millis(50))?;
-    let registry = Registry::load_in(root);
+    let registry = Registry::index_in(root);
     if registry.get(id).is_none() {
         return Err("This workspace no longer exists.".into());
+    }
+    if id.starts_with(LINK_PREFIX) {
+        state_in(root, id)?;
     }
     Ok((lock, registry))
 }
@@ -254,11 +382,11 @@ pub fn create_workspace(name: &str) -> Result<WorkspaceInfo, String> {
 
 fn create_in(root: &Path, name: &str) -> Result<WorkspaceInfo, String> {
     let name = workspace_name(name)?;
-    update(root, |registry| register(registry, name))
+    update(root, |registry| register(root, registry, name))
 }
 
-fn register(registry: &mut Registry, name: String) -> Result<WorkspaceInfo, String> {
-    registry.check_unique(&name, "")?;
+fn register(root: &Path, registry: &mut Registry, name: String) -> Result<WorkspaceInfo, String> {
+    registry.check_unique(root, &name, "")?;
     let info = WorkspaceInfo {
         id: model::id(),
         name,
@@ -282,9 +410,22 @@ fn create_and_open_in(
     let name = workspace_name(name)?;
     let _lock = lock_registry(root, Duration::from_secs(1))?;
     let mut registry = Registry::load_in(root);
-    let info = register(&mut registry, name)?;
+    let info = register(root, &mut registry, name)?;
     registry.last.clone_from(&info.id);
-    let dir = dir_in(root, &info.id)?;
+    let opened = initialize(root, &info.id, |store| {
+        let snapshot = store.load()?;
+        registry.save_in(root)?;
+        Ok((store, snapshot))
+    })?;
+    Ok((info, opened))
+}
+
+fn initialize<T>(
+    root: &Path,
+    id: &str,
+    publish: impl FnOnce(Store) -> Result<T, String>,
+) -> Result<T, String> {
+    let dir = dir_in(root, id)?;
     crate::create_private_dir(&root.join(SUBDIR))?;
     // Only roll back a directory we exclusively created. Recovery treats
     // every valid directory as a workspace, even without a registry entry.
@@ -293,12 +434,7 @@ fn create_and_open_in(
     #[cfg(not(unix))]
     let created = fs::create_dir(&dir);
     created.map_err(|e| format!("Cannot create workspace directory: {e}"))?;
-    let result = (|| {
-        let store = Store::open_in(&dir)?;
-        let snapshot = store.load()?;
-        registry.save_in(root)?;
-        Ok((info, (store, snapshot)))
-    })();
+    let result = Store::open_in(&dir).and_then(publish);
     if let Err(error) = &result
         && let Err(cleanup) = fs::remove_dir_all(&dir)
     {
@@ -316,7 +452,10 @@ pub fn rename_workspace(id: &str, name: &str) -> Result<String, String> {
 fn rename_in(root: &Path, id: &str, name: &str) -> Result<String, String> {
     let name = workspace_name(name)?;
     update(root, |registry| {
-        registry.check_unique(&name, id)?;
+        if state_in(root, id)?.is_some() {
+            return Err("Rename a shared workspace on its server.".into());
+        }
+        registry.check_unique(root, &name, id)?;
         let entry = registry
             .workspaces
             .iter_mut()
@@ -365,6 +504,13 @@ fn remove_after_close_in(
     }
     let dir = dir_in(root, id)?;
     let (_registry_lock, original) = lock_member(root, id)?;
+    if let Some(raw) = state_in(root, id)? {
+        let value: Value =
+            serde_json::from_str(&raw).map_err(|_| "Cannot check the workspace link.")?;
+        if value["detached"].as_bool() != Some(true) {
+            return Err("Disconnect this shared workspace before deleting the local copy.".into());
+        }
+    }
     // Hold its writer lock while deleting, so a workspace open in another
     // instance is refused instead of being removed underneath it.
     let lock = match OpenOptions::new()
@@ -646,6 +792,138 @@ mod tests {
         assert!(error.contains("no longer exists"));
         assert!(!dir_in(root, &id).unwrap().exists());
         assert!(Registry::load_in(root).get(&id).is_none());
+    }
+
+    fn link(host: &str) -> Value {
+        json!({
+            "origin": format!("https://{host}.test"), "instance_id": "server",
+            "member_id": "member", "workspace_id": "remote", "name": "Payments",
+            "detached": false, "role": "viewer", "queue": [host]
+        })
+    }
+
+    #[test]
+    fn damaged_index_recovers_independent_links_without_claiming_the_writer_or_dropping_drafts() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let ws = model::Workspace::default();
+        let mut north = link("north");
+        let mut harbor = link("harbor");
+        harbor["role"] = json!("editor");
+        let a = create_linked_in(root, "Payments", &ws, &north.to_string()).unwrap();
+        let b = create_linked_in(root, "Payments", &ws, &harbor.to_string()).unwrap();
+        assert_ne!(a.id, b.id);
+        assert_ne!(a.id, "remote");
+        assert_eq!(Registry::load_in(root).last, DEFAULT_WORKSPACE);
+        let mut writer = Store::open_registered(root, &a.id).unwrap();
+        let draft = model::Request {
+            url: "https://example.test/private".into(),
+            ..Default::default()
+        };
+        writer.checkpoint("draft", &draft).unwrap();
+        writer.save(&ws).unwrap();
+        assert!(Store::open_registered(root, &a.id).is_err());
+        fs::write(root.join(REGISTRY), b"damaged").unwrap();
+        let recovered = Registry::load_in(root);
+        assert_eq!(recovered.name(&a.id), "Payments");
+        assert_eq!(recovered.name(&b.id), "Payments");
+        let states: std::collections::BTreeMap<_, _> = linked_states_in(root, &recovered)
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert_eq!(states.len(), 2);
+        assert_eq!(states[&a.id], north.to_string());
+        assert_eq!(states[&b.id], harbor.to_string());
+        assert!(!states[&a.id].contains("private"));
+        assert!(create_linked_in(root, "Payments", &ws, &north.to_string()).is_err());
+        let local = create_in(root, "Payments").unwrap();
+        assert!(create_in(root, "payments").is_err());
+        rename_in(root, &local.id, "Home").unwrap();
+        rename_in(root, &local.id, "Payments").unwrap();
+        assert!(rename_in(root, &a.id, "New name").is_err());
+        assert!(remove_after_close_in(root, &a.id, Some(|| panic!("closed active link"))).is_err());
+        let mut other_account = north.clone();
+        other_account["member_id"] = json!("other");
+        assert!(
+            writer
+                .commit_sync(&ws, &[], &[], &other_account.to_string())
+                .is_err()
+        );
+        assert_eq!(writer.sync_state().unwrap().unwrap(), north.to_string());
+        north["name"] = json!("Billing");
+        writer
+            .commit_sync(&ws, &[], &[], &north.to_string())
+            .unwrap();
+        assert_eq!(Registry::load_in(root).name(&a.id), "Billing");
+        drop(writer);
+        assert!(remove_in(root, &a.id).is_err());
+        let personal = Store::open_registered(root, DEFAULT_WORKSPACE).unwrap();
+        assert!(personal.checkpoints().unwrap().is_empty());
+        drop(personal);
+        let mut reopened = Store::open_registered(root, &a.id).unwrap();
+        assert_eq!(reopened.checkpoints().unwrap()[0].request, draft);
+        north["detached"] = json!(true);
+        reopened
+            .commit_sync(&ws, &[], &[], &north.to_string())
+            .unwrap();
+        drop(reopened);
+        remove_in(root, &a.id).unwrap();
+        assert_eq!(
+            linked_states_in(root, &Registry::load_in(root)).unwrap(),
+            [(b.id, harbor.to_string())]
+        );
+    }
+
+    #[test]
+    fn concurrent_adds_reserve_exactly_one_copy_per_link_identity() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let ws = model::Workspace::default();
+        let raw = link("north").to_string();
+        let start = std::sync::Barrier::new(2);
+        let add = || {
+            start.wait();
+            create_linked_in(root, "Payments", &ws, &raw)
+        };
+        let (one, two) = std::thread::scope(|scope| {
+            let other = scope.spawn(add);
+            (add(), other.join().unwrap())
+        });
+        assert_ne!(one.is_ok(), two.is_ok());
+        assert!(one.err().or(two.err()).unwrap().contains("already added"));
+        for field in ["instance_id", "member_id", "workspace_id"] {
+            let mut other = link("north");
+            other[field] = json!("other");
+            create_linked_in(root, "Payments", &ws, &other.to_string()).unwrap();
+        }
+        assert_eq!(
+            linked_states_in(root, &Registry::index_in(root))
+                .unwrap()
+                .len(),
+            4
+        );
+        assert_eq!(fs::read_dir(root.join(SUBDIR)).unwrap().count(), 4);
+    }
+
+    #[test]
+    fn failed_link_does_not_publish_or_make_an_incomplete_copy_local() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let mut ws = model::Workspace::default();
+        ws.requests.push(model::Request {
+            auth: model::Auth::Bearer,
+            auth_value: "test-only".into(),
+            ..Default::default()
+        });
+        assert!(create_linked_in(root, "Payments", &ws, &link("north").to_string()).is_err());
+        assert_eq!(Registry::load_in(root), Registry::default());
+        let id = format!("{LINK_PREFIX}interrupted");
+        let dir = dir_in(root, &id).unwrap();
+        fs::create_dir(&dir).unwrap();
+        assert!(Store::open_registered(root, &id).is_err());
+        assert!(rename_in(root, &id, "Personal").is_err());
+        assert!(remove_in(root, &id).is_err());
+        assert!(!dir.join(crate::DB_NAME).exists());
     }
 
     #[test]

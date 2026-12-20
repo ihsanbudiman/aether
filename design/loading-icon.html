@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Aether · Animated icon</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.4 var(--font-sans, system-ui, sans-serif); }
+  main { max-width: 760px; margin: auto; }
+  button { color: inherit; font: inherit; cursor: pointer; border: 0; padding: 0; background: transparent; }
+  button:focus-visible { outline: 2px solid var(--ring, #86aaff); outline-offset: 2px; }
+  .options { display: grid; grid-template-columns: repeat(4, 1fr); gap: 7px; margin-bottom: 8px; }
+  .options button, .response { background: #101114; color: #f3f4f6; border-radius: var(--radius, 10px); }
+  .options button { display: grid; place-items: center; gap: 9px; font-size: 13px; padding: 16px 0 12px; color: #b9bbc4; }
+  .options button:hover { background: #1d1e23; }
+  .options button[aria-pressed=true] { box-shadow: inset 0 0 0 1.5px #a5b7ff; background: #191e30; color: #d1dbff; }
+  .response { position: relative; display: flex; min-height: 282px; padding: 16px; flex-direction: column; align-items: center; justify-content: center; }
+  .tools { position: absolute; top: 12px; right: 12px; display: flex; gap: 4px; }
+  .tools button { display: grid; place-items: center; min-width: 32px; height: 30px; border-radius: 6px; color: #b3b6c1; font-size: 12px; font-variant-numeric: tabular-nums; }
+  .tools button:hover, .tools button[aria-pressed=true] { background: #272930; color: white; }
+  h1 { margin: 14px 0 0; font-size: 17px; font-weight: 600; letter-spacing: -.35px; }
+  p { color: #a5a7b1; margin: 5px 0 16px; font-size: 13px; }
+  #cancel { display: flex; align-items: center; justify-content: center; gap: 8px; width: 98px; height: 34px; background: #222328; border: 1px solid #3a3c42; border-radius: 7px; font-size: 13px; font-weight: 550; }
+  #cancel:hover { background: #303137; }
+  #cancel::before { content: ''; width: 9px; height: 9px; border-radius: 2px; background: currentColor; }
+  .stopped #cancel::before { clip-path: polygon(0 0, 100% 50%, 0 100%); }
+  .stopped #stage { visibility: hidden; }
+  .mark { display: block; width: 44px; height: 44px; overflow: visible; fill: #f4f4f4; }
+  #stage .mark { width: 64px; height: 64px; }
+  .mark * { transform-origin: 12px 12px; }
+
+  .trace .frame { opacity: .3; }
+  .trace .trail { fill: none; stroke: white; stroke-width: 4; stroke-linejoin: miter; animation: draw 2s cubic-bezier(.48,.06,.42,.95) -.87s infinite; }
+  @keyframes draw {
+    0% { stroke-dasharray: 0 120; stroke-dashoffset: 0; }
+    50% { stroke-dasharray: 60 120; stroke-dashoffset: 0; }
+    100% { stroke-dasharray: 60 120; stroke-dashoffset: -60; }
+  }
+  .trace .core { animation: blink 2s ease-in-out -.87s infinite; }
+  @keyframes blink { 0%, 100% { opacity: 1; } 50% { opacity: .32; } }
+
+  .dispatch .core { animation: send 2.5s cubic-bezier(.52,0,.28,1) -.55s infinite; }
+  @keyframes send {
+    0%, 100% { transform: translate(0,0); }
+    20%, 80% { transform: translate(4px,1px) scale(.72); }
+    32%, 68% { opacity: 1; }
+    43%, 57% { transform: translate(4px,14px) scale(.72); opacity: 0; }
+  }
+
+  .turn .frame { animation: turn 4.4s cubic-bezier(.78,0,.22,1) -.48s infinite; }
+  @keyframes turn {
+    0% { transform: rotate(0); }
+    25% { transform: rotate(90deg); }
+    50% { transform: rotate(180deg); }
+    75% { transform: rotate(270deg); }
+    100% { transform: rotate(360deg); }
+  }
+  .turn .core { animation: pivot 1.1s ease-in-out -.48s infinite; }
+  @keyframes pivot { 50% { transform: scale(.62); } }
+
+  .echo .core { animation: beat 1.9s ease-in-out -.6s infinite; }
+  .echo .ring { fill: none; stroke: #f4f4f4; stroke-width: .8; animation: echo 1.9s ease-out -.6s infinite; }
+  .echo .ring:last-child { animation-delay: -.28s; }
+  @keyframes beat { 0%, 100% { transform: scale(1); } 18% { transform: scale(1.48); } 48% { transform: scale(1); } }
+  @keyframes echo {
+    0% { transform: scale(.15); opacity: 0; }
+    16% { opacity: .75; }
+    88%, 100% { transform: scale(1.54); opacity: 0; }
+  }
+</style>
+</head>
+<body>
+<main>
+  <div class="options" role="group" aria-label="Aether icon animation">
+    <button data-style="dispatch" aria-pressed="true">Dispatch</button>
+    <button data-style="trace" aria-pressed="false">Trace</button>
+    <button data-style="turn" aria-pressed="false">Pivot</button>
+    <button data-style="echo" aria-pressed="false">Echo</button>
+  </div>
+  <section class="response" aria-label="Response preview">
+    <div class="tools">
+      <button id="speed" title="Half speed" aria-pressed="false">1×</button>
+      <button id="pause" aria-label="Pause animations"><svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M4 2h3v12H4zM9 2h3v12H9z"/></svg></button>
+    </div>
+    <div id="stage"></div>
+    <h1 aria-live="polite">Waiting for a response</h1>
+    <p>POST · Workspace defaults</p>
+    <button id="cancel">Cancel</button>
+  </section>
+</main>
+<!-- The two parts of workspace/logo in desktop/src/icons.rs. -->
+<template id="logo">
+  <svg class="mark" aria-hidden="true" viewBox="-4 -4 32 32">
+    <path class="frame" d="M2 2H22V22H18V6H6V18H14V22H2Z"/>
+    <path class="core" d="M10 10H14V14H10Z"/>
+  </svg>
+</template>
+<script>
+  const main = document.querySelector('main');
+  const choices = document.querySelectorAll('[data-style]');
+  const stage = document.querySelector('#stage');
+  const pause = document.querySelector('#pause');
+  const speed = document.querySelector('#speed');
+  const cancel = document.querySelector('#cancel');
+  let paused = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  let slow = false;
+
+  function playback() {
+    for (const animation of main.getAnimations({subtree: true})) {
+      animation.updatePlaybackRate(slow ? .5 : 1);
+      if (paused) animation.pause();
+      else animation.play();
+    }
+    pause.setAttribute('aria-label', paused ? 'Play animations' : 'Pause animations');
+    pause.querySelector('path').setAttribute('d', paused ? 'M4 2L14 8 4 14Z' : 'M4 2h3v12H4zM9 2h3v12H9z');
+    speed.setAttribute('aria-pressed', String(slow));
+    speed.textContent = slow ? '½×' : '1×';
+  }
+
+  function show(button) {
+    choices.forEach(choice => choice.setAttribute('aria-pressed', String(choice === button)));
+    stage.replaceChildren(button.querySelector('svg').cloneNode(true));
+    main.classList.remove('stopped');
+    document.querySelector('h1').textContent = 'Waiting for a response';
+    cancel.textContent = 'Cancel';
+    playback();
+  }
+
+  for (const button of choices) {
+    const mark = document.querySelector('#logo').content.firstElementChild.cloneNode(true);
+    mark.classList.add(button.dataset.style);
+    if (button.dataset.style === 'trace') {
+      mark.insertAdjacentHTML('beforeend', '<path class="trail" d="M14 20H4V4H20V22"/>');
+    }
+    if (button.dataset.style === 'echo') {
+      mark.insertAdjacentHTML('beforeend', '<rect class="ring" x="2" y="2" width="20" height="20"/>'.repeat(2));
+    }
+    button.prepend(mark);
+    button.onclick = () => show(button);
+  }
+  show(choices[0]);
+  pause.onclick = () => { paused = !paused; playback(); };
+  speed.onclick = () => { slow = !slow; playback(); };
+  cancel.onclick = () => {
+    if (main.classList.contains('stopped')) return show(document.querySelector('[data-style][aria-pressed=true]'));
+    main.classList.add('stopped');
+    document.querySelector('h1').textContent = 'Request canceled';
+    cancel.textContent = 'Replay';
+    stage.replaceChildren();
+  };
+</script>
+</body>
+</html>

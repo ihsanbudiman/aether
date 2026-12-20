@@ -26,10 +26,14 @@ fn fixture() -> Workspace {
         },
         trash: vec![],
         pending_purge: vec![],
-        folders: vec!["Accounts/Users".into(), "Empty".into()],
+        folders: vec!["Accounts".into(), "Accounts/Users".into(), "Empty".into()],
         folder_auth: BTreeMap::new(),
         folder_details: BTreeMap::new(),
-        folder_ids: BTreeMap::new(),
+        folder_ids: BTreeMap::from([
+            ("Accounts".into(), "accounts".into()),
+            ("Accounts/Users".into(), "users".into()),
+            ("Empty".into(), "empty".into()),
+        ]),
         active: request.id.clone(),
         tabs: vec![request.id.clone()],
         remember: true,
@@ -267,17 +271,333 @@ fn invalid_credentials_block_entire_save_and_preserve_previous_snapshot() {
     assert_no_secret(root.path());
 }
 
+fn legacy_store(dir: &Path, ws: &Workspace, version: i64) -> Connection {
+    let db = Connection::open(dir.join(DB_NAME)).unwrap();
+    db.execute_batch("CREATE TABLE workspace(id INTEGER PRIMARY KEY, snapshot TEXT NOT NULL);")
+        .unwrap();
+    if version == 2 {
+        db.execute_batch("CREATE TABLE checkpoints(tab TEXT PRIMARY KEY,draft TEXT NOT NULL,omitted INTEGER NOT NULL) STRICT;
+            CREATE TABLE revisions(request_id TEXT NOT NULL,revision INTEGER NOT NULL,saved_at INTEGER NOT NULL,
+                draft TEXT NOT NULL CHECK(json_valid(draft)),PRIMARY KEY(request_id,revision)) STRICT;").unwrap();
+    }
+    let mut safe = ws.clone();
+    strip_secrets(&mut safe);
+    write_snapshot(&db, &safe).unwrap();
+    db.pragma_update(None, "user_version", version).unwrap();
+    db
+}
+
 #[test]
-fn recovery_migrates_v1_and_clear_is_atomic_and_final() {
+fn v2_history_keeps_original_saves_baselines_and_each_change_after_emptying_trash() {
+    let root = tempdir().unwrap();
+    let mut ws = fixture();
+    ws.folder_ids.clear();
+    ws.folders.remove(0);
+    ws.requests[0].revision = 49;
+    ws.requests[0].url = "https://example.test/49".into();
+    let old = legacy_store(root.path(), &ws, 2);
+    for n in 30..=49 {
+        let r = Request {
+            revision: n,
+            url: format!("https://example.test/{n}"),
+            ..ws.requests[0].clone()
+        };
+        old.execute(
+            "INSERT INTO revisions VALUES('list',?1,?2,?3)",
+            rusqlite::params![n as i64, n as i64 + 100, serde_json::to_string(&r).unwrap()],
+        )
+        .unwrap();
+    }
+    old.execute(
+        "INSERT INTO checkpoints VALUES('private',?1,0)",
+        [serde_json::to_string(&ws.requests[0]).unwrap()],
+    )
+    .unwrap();
+    drop(old);
+    let mut store = Store::open_in(root.path()).unwrap();
+    assert_eq!(schema_version(&store.db).unwrap(), 3);
+    assert!(store.sync_state().unwrap().is_none());
+    let mut ws = store.load().unwrap();
+    let folder = ws.folder_ids["Accounts/Users"].clone();
+    assert_eq!(ws.folder_ids.len(), 3);
+    assert_eq!(store.changes(None, 100).unwrap().len(), 23);
+    assert_eq!(store.checkpoints().unwrap()[0].tab, "private");
+    for n in 50..=74 {
+        ws.requests[0].revision = n;
+        ws.requests[0].url = format!("https://example.test/{n}");
+        store.commit_saves(&ws, &[], &["list".into()]).unwrap();
+    }
+    ws.requests[0].name = "New title".into();
+    store.save(&ws).unwrap();
+    ws.requests[0].folder = "Empty".into();
+    store.save(&ws).unwrap();
+    let request = ws.requests.remove(0);
+    ws.trash.push(model::Trashed {
+        id: "trash".into(),
+        requests: vec![request.clone()],
+        ..Default::default()
+    });
+    store.save(&ws).unwrap();
+    ws.trash.clear();
+    ws.pending_purge.push(request.id.clone());
+    store.save(&ws).unwrap();
+    ws.pending_purge.clear();
+    store.save(&ws).unwrap();
+    drop(store);
+
+    let mut store = Store::open_in(root.path()).unwrap();
+    assert_eq!(store.revisions("list").unwrap().len(), 45);
+    assert!(store.changes(None, 0).unwrap().is_empty());
+    let mut all = Vec::<Change>::new();
+    loop {
+        let page = store.changes(all.last().map(|c| c.seq), 7).unwrap();
+        if page.is_empty() {
+            break;
+        }
+        assert!(page.len() <= 7);
+        all.extend(page);
+    }
+    assert_eq!(all.len(), 52);
+    assert!(all.windows(2).all(|pair| pair[0].seq > pair[1].seq));
+    assert_eq!(
+        all[..4]
+            .iter()
+            .map(|c| c.action.as_str())
+            .collect::<Vec<_>>(),
+        ["Purged", "Deleted", "Moved", "Renamed"]
+    );
+    assert!(
+        all.iter()
+            .any(|c| c.item_id == folder && c.action == "Baseline" && c.request.is_none())
+    );
+    for (n, c) in (30..=49).zip(all.iter().rev()) {
+        let r = c.request.as_ref().unwrap();
+        assert_eq!(r.id, "list");
+        assert_eq!(r.revision, n);
+        assert_eq!(c.saved_at, n as i64 + 100);
+        assert_eq!(r.url, format!("https://example.test/{n}"));
+    }
+    let old = all.last().unwrap().request.clone().unwrap();
+    ws.requests.push(old.clone());
+    store.commit_saves(&ws, &[], &[old.id]).unwrap();
+    assert_eq!(store.changes(None, 1).unwrap()[0].action, "Restored");
+    assert_eq!(store.revisions("list").unwrap().len(), 46);
+    assert_no_secret(root.path());
+}
+
+#[test]
+fn v2_import_sanitizes_legacy_credentials_and_baselines_unversioned_and_trashed_requests() {
+    let root = tempdir().unwrap();
+    let mut ws = fixture();
+    let mut deleted = ws.requests[0].clone();
+    deleted.id = "trashed".into();
+    ws.trash.push(model::Trashed {
+        requests: vec![deleted],
+        ..Default::default()
+    });
+    let old = legacy_store(root.path(), &ws, 2);
+    let mut unsafe_draft = ws.requests[0].clone();
+    unsafe_draft.id = "prior".into();
+    unsafe_draft.auth_value = MARKER.into();
+    old.execute(
+        "INSERT INTO revisions VALUES('prior',2,100,?1)",
+        [serde_json::to_string(&unsafe_draft).unwrap()],
+    )
+    .unwrap();
+    drop(old);
+    let mut store = Store::open_in(root.path()).unwrap();
+    let mut ws = store.load().unwrap();
+    let log = store.changes(None, 50).unwrap();
+    let prior = log
+        .iter()
+        .find(|c| c.item_id == "prior")
+        .unwrap()
+        .request
+        .as_ref()
+        .unwrap();
+    assert_eq!(prior.id, "prior");
+    assert!(prior.unsafe_fields().is_empty());
+    assert!(!serde_json::to_string(prior).unwrap().contains(MARKER));
+    for id in ["list", "trashed"] {
+        assert!(
+            log.iter()
+                .any(|c| c.item_id == id && c.action == "Baseline" && c.request.is_some())
+        );
+    }
+    ws.requests.extend(ws.trash.remove(0).requests);
+    store.save(&ws).unwrap();
+    assert_eq!(store.changes(None, 1).unwrap()[0].action, "Restored");
+}
+
+#[test]
+fn interrupted_v2_upgrade_keeps_legacy_rows_and_readable_backup() {
+    let root = tempdir().unwrap();
+    let ws = fixture();
+    let old = legacy_store(root.path(), &ws, 2);
+    old.execute(
+        "INSERT INTO revisions VALUES('list',2,100,?1)",
+        [serde_json::to_string(&ws.requests[0]).unwrap()],
+    )
+    .unwrap();
+    old.execute_batch("CREATE TRIGGER interrupt BEFORE UPDATE ON workspace BEGIN SELECT RAISE(FAIL,'interrupted'); END;").unwrap();
+    drop(old);
+    assert!(
+        Store::open_in(root.path())
+            .err()
+            .unwrap()
+            .contains("interrupted")
+    );
+    let files: Vec<_> = fs::read_dir(root.path())
+        .unwrap()
+        .filter_map(|e| {
+            let path = e.unwrap().path();
+            (path.extension()?.to_str()? == "sqlite3").then_some(path)
+        })
+        .collect();
+    assert_eq!(files.len(), 2);
+    for file in files {
+        let db = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        assert_eq!(schema_version(&db).unwrap(), 2);
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM revisions", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert!(db.prepare("SELECT * FROM change_history").is_err());
+        assert!(db.prepare("SELECT * FROM sync_state").is_err());
+        assert_eq!(read_snapshot(&db).unwrap().unwrap().requests, ws.requests);
+    }
+}
+
+#[test]
+fn folder_rename_and_move_do_not_rewrite_child_history_or_log_private_values() {
     let root = tempdir().unwrap();
     let mut store = Store::open_in(root.path()).unwrap();
     let mut ws = fixture();
     store.save(&ws).unwrap();
+    let before = store.changes(None, 100).unwrap().len();
+    ws.requests[0].revision += 1;
+    ws.tabs.clear();
+    ws.history.clear();
+    store.commit_saves(&ws, &[], &["list".into()]).unwrap();
+    assert_eq!(store.changes(None, 100).unwrap().len(), before);
+    for (old, new) in [("Accounts", "Renamed"), ("Accounts/Users", "Renamed/Users")] {
+        let id = ws.folder_ids.remove(old).unwrap();
+        ws.folder_ids.insert(new.into(), id);
+        *ws.folders.iter_mut().find(|p| *p == old).unwrap() = new.into();
+    }
+    ws.requests[0].folder = "Renamed/Users".into();
+    store.save(&ws).unwrap();
+    assert_eq!(store.changes(None, 1).unwrap()[0].action, "Renamed");
+    let folder = ws.folder_ids.remove("Renamed/Users").unwrap();
+    ws.folder_ids.insert("Empty/Users".into(), folder);
+    ws.folders[1] = "Empty/Users".into();
+    ws.requests[0].folder = "Empty/Users".into();
+    store.save(&ws).unwrap();
+    let changes = store.changes(None, 100).unwrap();
+    assert_eq!(changes.len(), before + 2);
+    assert_eq!(changes[0].action, "Moved");
+    assert_eq!(changes[0].item_id, "users");
+    ws.environments[0].variables[0].value = "private-variable".into();
+    ws.remember = false;
+    ws.folder_details
+        .entry("Empty".into())
+        .or_default()
+        .variables
+        .push(("k".into(), "private-variable".into()));
+    store.save(&ws).unwrap();
+    let private = store.changes(None, 3).unwrap();
+    assert_eq!(private.len(), 3);
+    assert!(
+        private
+            .iter()
+            .all(|c| c.request.is_none() && !c.name.contains("private-variable"))
+    );
+    assert_eq!(store.changes(None, 100).unwrap().len(), before + 5);
+    assert_no_secret(root.path());
+}
+
+#[test]
+fn saved_example_actions_stay_local_and_survive_restart_without_send_history() {
+    let root = tempdir().unwrap();
+    let mut store = Store::open_in(root.path()).unwrap();
+    let mut ws = fixture();
+    ws.remember = false;
+    let original = r#"{"queue":[1]}"#;
+    store.commit_sync(&ws, &[], &[], original).unwrap();
+    store.record_example("Created").unwrap();
+    store.record_example("Deleted").unwrap();
+    drop(store);
+
+    let store = Store::open_in(root.path()).unwrap();
+    let changes = store.changes(None, 2).unwrap();
+    assert_eq!(changes[0].action, "Deleted");
+    assert_eq!(changes[1].action, "Created");
+    for change in changes {
+        assert_eq!(change.item_id, "example");
+        assert_eq!(change.name, "Saved example");
+        assert!(change.request.is_none());
+    }
+    assert!(store.revisions("example").unwrap().is_empty());
+    assert!(store.load().unwrap().history.is_empty());
+    assert_eq!(store.sync_state().unwrap().as_deref(), Some(original));
+}
+
+#[test]
+fn saved_example_actions_reject_private_text_without_echoing_or_storing_it() {
+    let root = tempdir().unwrap();
+    let mut store = Store::open_in(root.path()).unwrap();
+    let error = store
+        .record_example(&format!("Created {MARKER}"))
+        .unwrap_err();
+    assert!(!error.contains(MARKER));
+    assert!(store.record_example("Private").is_err());
+    assert!(store.changes(None, 1).unwrap().is_empty());
+    assert_no_secret(root.path());
+}
+
+#[test]
+fn sync_and_history_commit_with_the_snapshot_and_checkpoint_clear_or_not_at_all() {
+    let root = tempdir().unwrap();
+    let mut store = Store::open_in(root.path()).unwrap();
+    let mut ws = fixture();
+    let original = r#"{ "queue": [1] }"#;
+    store.commit_sync(&ws, &[], &[], original).unwrap();
+    store.save(&ws).unwrap();
+    assert_eq!(store.sync_state().unwrap().as_deref(), Some(original));
+    let before = store.changes(None, 100).unwrap().len();
+    ws.requests[0].url = "https://example.test/offline".into();
+    store.checkpoint("private", &ws.requests[0]).unwrap();
+    assert!(
+        store
+            .commit_sync(&ws, &["private".into()], &["list".into()], "invalid JSON")
+            .is_err()
+    );
+    assert_eq!(store.changes(None, 100).unwrap().len(), before);
+    assert_eq!(store.load().unwrap().requests, fixture().requests);
+    assert_eq!(store.checkpoints().unwrap()[0].request, ws.requests[0]);
+    assert_eq!(store.sync_state().unwrap().as_deref(), Some(original));
+    let next = r#"{"queue":[1,2]}"#;
     store
-        .db
-        .execute_batch("DROP TABLE checkpoints; DROP TABLE revisions; PRAGMA user_version=1;")
+        .commit_sync(&ws, &["private".into()], &["list".into()], next)
         .unwrap();
     drop(store);
+    let store = Store::open_in(root.path()).unwrap();
+    assert_eq!(store.sync_state().unwrap().as_deref(), Some(next));
+    assert!(store.checkpoints().unwrap().is_empty());
+    assert_eq!(store.changes(None, 100).unwrap().len(), before + 1);
+    assert_eq!(
+        store.changes(None, 1).unwrap()[0].request.as_ref(),
+        Some(&ws.requests[0])
+    );
+    assert_no_secret(root.path());
+}
+
+#[test]
+fn recovery_migrates_v1_and_clear_is_atomic_and_final() {
+    let root = tempdir().unwrap();
+    let mut ws = fixture();
+    drop(legacy_store(root.path(), &ws, 1));
     let mut store = Store::open_in(root.path()).unwrap();
     assert_eq!(store.load().unwrap().requests, ws.requests);
     let mut draft = ws.requests[0].clone();
@@ -363,7 +683,7 @@ fn failed_sql_write_rolls_back() {
 }
 
 #[test]
-fn explicit_versions_are_atomic_deduplicated_and_pruned_per_request() {
+fn explicit_versions_are_atomic_deduplicated_and_unbounded_per_request() {
     let root = tempdir().unwrap();
     let mut store = Store::open_in(root.path()).unwrap();
     let mut ws = fixture();
@@ -372,7 +692,6 @@ fn explicit_versions_are_atomic_deduplicated_and_pruned_per_request() {
         revision: 1,
         ..Default::default()
     });
-    store.save(&ws).unwrap();
     assert!(store.revisions("list").unwrap().is_empty());
     store
         .commit_saves(&ws, &[], &["list".into(), "other".into()])
@@ -389,13 +708,13 @@ fn explicit_versions_are_atomic_deduplicated_and_pruned_per_request() {
     drop(store);
     let mut store = Store::open_in(root.path()).unwrap();
     let versions = store.revisions("list").unwrap();
-    assert_eq!(versions.len(), 20);
+    assert_eq!(versions.len(), 24);
     assert_eq!(versions[0].request.revision, 26);
     assert!(versions[0].saved_at > 0);
-    assert_eq!(versions[19].request.revision, 7);
+    assert_eq!(versions[23].request.revision, 2);
     assert_eq!(store.revisions("other").unwrap().len(), 1);
     store.checkpoint("tab", &ws.requests[0]).unwrap();
-    store.db.execute_batch("CREATE TRIGGER reject AFTER INSERT ON revisions BEGIN SELECT RAISE(FAIL,'interrupted'); END;").unwrap();
+    store.db.execute_batch("CREATE TRIGGER reject AFTER INSERT ON change_history BEGIN SELECT RAISE(FAIL,'interrupted'); END;").unwrap();
     ws.requests[0].revision += 1;
     ws.requests[0].url = "https://example.test/interrupted".into();
     assert!(
@@ -410,7 +729,7 @@ fn explicit_versions_are_atomic_deduplicated_and_pruned_per_request() {
 }
 
 #[test]
-fn trash_survives_restart_validates_credentials_and_keeps_versions_until_purge() {
+fn trash_survives_restart_validates_credentials_and_keeps_versions_after_purge() {
     let root = tempdir().unwrap();
     let mut store = Store::open_in(root.path()).unwrap();
     let mut ws = fixture();
@@ -432,7 +751,7 @@ fn trash_survives_restart_validates_credentials_and_keeps_versions_until_purge()
     ws.trash.clear();
     ws.pending_purge.push("list".into());
     store.save(&ws).unwrap();
-    assert!(store.revisions("list").unwrap().is_empty());
+    assert_eq!(store.revisions("list").unwrap().len(), 1);
     assert_eq!(store.load().unwrap().pending_purge, ["list"]);
 }
 

@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["desktop", "model", "storage", "transport","protocol-client"]
+members = ["desktop", "model", "storage", "transport", "protocol-client", "shared", "sync-client"]
+exclude = ["server"]
 
 [profile.dev]
 debug = 0

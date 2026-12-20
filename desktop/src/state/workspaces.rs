@@ -54,6 +54,7 @@ impl Owner {
 
 struct Opened {
     id: String,
+    link: Option<super::collaboration::Link>,
     data: (storage::Store, model::Workspace),
     warning: Option<String>,
 }
@@ -76,6 +77,7 @@ fn change(
             previous.close();
             return Ok(Some(Opened {
                 id: info.id,
+                link: None,
                 data,
                 warning: None,
             }));
@@ -107,17 +109,27 @@ fn change(
             };
             return Ok(Some(Opened {
                 id: DEFAULT_WORKSPACE.into(),
+                link: None,
                 data,
                 warning,
             }));
         }
     };
     let data = persistence::open(&id)?;
+    let link = super::collaboration::Link::load(&data.0)?;
+    if link.as_ref().is_some_and(|l| l.detached || l.locked) {
+        return Err("Workspace unavailable. Reconnect in Connect server.".into());
+    }
     previous.close();
     let warning = storage::set_last_workspace(&id)
         .err()
         .map(|error| format!("Couldn't save the startup workspace. {error}"));
-    Ok(Some(Opened { id, data, warning }))
+    Ok(Some(Opened {
+        id,
+        data,
+        link,
+        warning,
+    }))
 }
 
 fn perform(
@@ -197,12 +209,17 @@ impl State {
 
     /// Why the open workspace can't close now. Brings the cause to the front.
     fn switch_blocker(&mut self) -> Option<&'static str> {
-        if let Some(i) = self.configs.iter().position(|c| c.dirty(&self.ws)) {
+        let disconnecting = self.team.pending_disconnect.is_some();
+        if !disconnecting && let Some(i) = self.configs.iter().position(|c| c.dirty(&self.ws)) {
             self.runner_view = false;
             self.active_config = Some(i);
             return Some("Save or discard the changes in this tab before switching workspaces.");
         }
-        if let Some(i) = self.tabs.iter().position(|t| t.needs_confirmation()) {
+        if let Some(i) = self.tabs.iter().position(|t| {
+            t.needs_confirmation()
+                && (t.grpc.as_ref().is_some_and(|g| g.running())
+                    || (!disconnecting && !self.is_linked()))
+        }) {
             self.select(i);
             if self.tab().grpc.as_ref().is_some_and(|g| g.running()) {
                 return Some("Stop the running session before switching workspaces.");
@@ -289,7 +306,18 @@ impl State {
                 self.notify(why);
                 return false;
             }
-            self.discard_checkpoints();
+            if self.team.pending_disconnect.is_some() {
+                self.configs.clear();
+                self.active_config = None;
+                self.discard_checkpoints();
+            } else if self.is_linked() && !self.is_viewer() && self.tabs.iter().any(|t| t.edited())
+            {
+                if !self.keep_switch_drafts() {
+                    return false;
+                }
+            } else {
+                self.discard_checkpoints();
+            }
             if self.worker.is_none() && !self.flush_for(leave, destination, discard_secrets) {
                 return false;
             }
@@ -331,6 +359,7 @@ impl State {
             Err(TryRecvError::Empty) => return false,
             Err(TryRecvError::Disconnected) => {
                 self.workspace_job = None;
+                self.team.pending_disconnect = None;
                 self.storage_error = "Workspace operation stopped. Reopen the workspace.".into();
                 return true;
             }
@@ -344,8 +373,12 @@ impl State {
         }
         let removals = reply.previous.removals;
         match reply.result {
-            Err(persistence::FlushError::Save(message)) => self.notify(&message),
+            Err(persistence::FlushError::Save(message)) => {
+                self.team.pending_disconnect = None;
+                self.notify(&message);
+            }
             Err(persistence::FlushError::Secrets) => {
+                self.team.pending_disconnect = None;
                 if let Some((action, destination)) = operation.leave() {
                     self.session_only = true;
                     self.show(Dialog::UnsavedSecrets(action));
@@ -363,7 +396,13 @@ impl State {
             }
             Ok(Some(opened)) => {
                 let deleting = matches!(operation, Operation::Delete);
+                self.team.opened(&opened.id, opened.link);
                 self.replace_with(&opened.id, opened.data);
+                if self.workspace_id() == DEFAULT_WORKSPACE
+                    && self.team.pending_disconnect.is_some()
+                {
+                    self.run_pending_disconnect();
+                }
                 if let Some(message) = opened.warning {
                     self.notify(&message);
                 } else if deleting && removals.is_empty() {
@@ -389,6 +428,7 @@ impl State {
         // the closed workspace can match a tab of the new one.
         let mut next = State {
             updater: std::mem::take(&mut self.updater),
+            team: std::mem::take(&mut self.team),
             sink: self.sink.take(),
             updates: self.updates.take(),
             sequence: self.sequence,
@@ -403,6 +443,7 @@ impl State {
                 next.received_release(status);
             }
         }
+        next.team.dismiss();
         next.adopt(id, Ok(opened));
         if let Some(store) = next.store.take() {
             next.start_worker(store);
@@ -420,12 +461,17 @@ impl State {
 
     pub fn rename_workspace(&mut self) {
         self.fields.menu = None;
+        if self.is_linked() {
+            return self.notify("Only the server admin can rename this workspace.");
+        }
         self.show(Dialog::RenameWorkspace);
         self.input = self.workspace_name().to_owned();
     }
 
     fn can_delete_workspace(&mut self) -> bool {
-        if self.workspace_id() == DEFAULT_WORKSPACE {
+        if self.is_linked() {
+            self.notify("Use Connections to disconnect a shared workspace.");
+        } else if self.workspace_id() == DEFAULT_WORKSPACE {
             self.notify("The default workspace can't be deleted.");
         } else if !self.owns_workspace() {
             self.notify("Read-only session. Reopen this workspace before deleting it.");

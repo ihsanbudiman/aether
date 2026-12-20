@@ -1,0 +1,815 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="Aether proposal: connect the native API client to independent workspace servers, manage users and keys on the web, and compare saved revisions.">
+<title>Aether · Shared workspaces plan</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --ink: var(--foreground, light-dark(#1c252c, #eff1f3));
+    --sub: color-mix(in srgb, var(--muted-foreground, light-dark(#576370, #acb6bf)) 78%, var(--ink));
+    --line: var(--border, light-dark(#d9dfe5, #39414b));
+    --paper: var(--card, light-dark(#fff, #21262d));
+    --soft: var(--secondary, light-dark(#f1f4f6, #2a3038));
+    --blue: var(--info, light-dark(#135db5, #8bbfff));
+    --good: var(--success, light-dark(#087857, #68dabe));
+    --bad: var(--destructive, light-dark(#b6344a, #ff98a3));
+    --curve: var(--radius, 10px);
+    --mono: var(--font-mono, ui-monospace, SFMono-Regular, Consolas, monospace);
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 15px/1.55 var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif); color: var(--ink); }
+  main { max-width: 880px; margin: 0 auto; }
+  button, input { font: inherit; color: inherit; }
+  button, summary, input[type=checkbox], label { cursor: pointer; }
+  button { border: 0; background: transparent; padding: 0; }
+  button:focus-visible, a:focus-visible, summary:focus-visible, input:focus-visible {
+    outline: 2px solid var(--ring, var(--blue)); outline-offset: 2px;
+  }
+  button:disabled { opacity: .45; cursor: default; }
+  a { color: inherit; text-underline-offset: 3px; }
+  svg { flex: none; vertical-align: middle; }
+  p, figure, h1, h2, h3, h4, ol, ul, dl, dd { margin: 0; }
+  p + p { margin-top: 9px; }
+  strong, b, th { font-weight: 630; }
+  small, .small { font-size: 13px; line-height: 1.5; color: var(--sub); }
+  code, .mono { font: .9em/1.5 var(--mono); overflow-wrap: anywhere; }
+  code { background: var(--soft); padding: .08em .28em; border-radius: 4px; }
+  .bar, .row, .navrow, .end, .brand { display: flex; align-items: center; gap: 9px; }
+  .bar, .end, .navrow, .apart { justify-content: space-between; }
+  .bar { padding: 8px 0 14px; }
+  .brand { font-size: 15px; letter-spacing: -.02em; line-height: 1.25; }
+  .brand b { font-size: 17px; }
+  .slash { color: var(--sub); opacity: .6; }
+  .mark { width: 24px; height: 24px; fill: currentColor; }
+  .label, .cap, .number, .status { color: var(--sub); font: 500 11px/1.45 var(--mono); letter-spacing: .065em; text-transform: uppercase; }
+  .cap { display: block; margin: 0 0 8px; }
+  .label { display: inline-flex; align-items: center; gap: 7px; }
+  .label::before { content: ""; height: 6px; width: 6px; border-radius: 50%; background: var(--chart-2, var(--good)); }
+  .navrow { border-bottom: 1px solid var(--line); }
+  nav { display: flex; gap: clamp(8px, 6vw - 31px, 21px); flex-wrap: wrap; }
+  nav a, .tool, .jump { font-size: 13px; font-weight: 540; text-decoration: none; color: var(--sub); }
+  nav a { padding: 9px 0 11px; border-bottom: 2px solid transparent; margin-bottom: -1px; }
+  nav a[aria-current], nav a:hover { color: var(--ink); border-color: currentColor; }
+  .tool { align-items: center; gap: 6px; padding: 6px 0; white-space: nowrap; }
+  .tool:hover, .jump:hover { color: var(--ink); text-decoration: underline; }
+  .interactive { display: none; }
+  .ready .interactive { display: inline-flex; }
+  .ready .chapter:not(.active), [hidden] { display: none !important; }
+  .chapter { padding-top: 27px; scroll-margin-top: 10px; }
+  .chapter + .chapter { margin-top: 26px; border-top: 1px solid var(--line); }
+  .ready .chapter + .chapter { margin-top: 0; border: 0; }
+  h2 { font-size: clamp(26px, 4.6vw, 36px); font-weight: 650; line-height: 1.15; letter-spacing: -.038em; text-wrap: balance; }
+  h3 { font-size: 19px; font-weight: 630; letter-spacing: -.023em; line-height: 1.3; margin: 26px 0 10px; }
+  h4 { font-size: 15px; line-height: 1.4; font-weight: 630; }
+  .intro { margin: 10px 0 21px; font-size: 16px; color: var(--sub); line-height: 1.5; max-width: 78ch; }
+  .end { padding: 16px 0 8px; border-top: 1px solid var(--line); margin-top: 24px; }
+  .jump { display: inline-flex; align-items: center; gap: 6px; color: var(--ink); }
+  .note { border-inline-start: 3px solid var(--chart-2, var(--good)); padding-left: 14px; margin: 20px 0 0; }
+  .note, dd, li p, td, .copy { font-size: 14px; }
+  .copy, dd, li p, .note { color: var(--sub); }
+  .note b, dd b, li b, td b, .copy b { color: var(--ink); }
+  .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 16px 28px; }
+  .cols p { margin-top: 5px; }
+  .box { padding: 16px; border: 1px solid var(--line); border-radius: var(--curve); background: var(--paper); }
+  .demo { background-color: color-mix(in srgb, var(--soft) 58%, transparent);
+    background-image: radial-gradient(color-mix(in srgb, var(--sub) 18%, transparent) .75px, transparent .85px);
+    background-size: 13px 13px; }
+  .demo .cols { gap: 16px; }
+  .demo .box, .browser { font-size: 14px; }
+  .demohead, figcaption { font-size: 12px; color: var(--sub); }
+  .demohead { margin-bottom: 12px; }
+  .demohead span { display: inline-flex; align-items: center; gap: 6px; }
+  .demohead .tool { padding: 0; font-size: 12px; }
+  .screen { display: flex; flex-direction: column; gap: 12px; }
+  .screen h4 { font-size: 16px; }
+  .fieldname { font-size: 12px; color: var(--sub); margin-bottom: 4px; display: block; }
+  .field { display: flex; align-items: center; gap: 8px; border: 1px solid var(--line); border-radius: 6px; font: 12px/1.5 var(--mono); padding: 8px 9px; }
+  .field svg { color: var(--sub); }
+  .action { background: var(--ink); color: var(--background, light-dark(#fff, #171b22)); padding: 9px 13px; font-size: 13px; font-weight: 600; justify-content: center; border-radius: 7px; gap: 7px; align-items: center; }
+  .action:not(:disabled):hover { opacity: .85; }
+  .screen .action { margin-top: auto; }
+  .group { font: 12px/1.3 var(--mono); color: var(--sub); display: flex; align-items: center; gap: 6px; }
+  .group:not(:first-child) { border-top: 1px solid var(--line); padding-top: 10px; margin-top: 10px; }
+  .item, .pick { display: flex; gap: 8px; align-items: center; line-height: 1.4; margin-top: 7px; font-weight: 520; }
+  .pick { padding: 7px 0; margin: 0; }
+  .pick input { margin: 0; width: 15px; height: 15px; accent-color: var(--ink); }
+  .role { font-size: 12px; color: var(--sub); margin-left: auto; font-weight: 450; }
+  .item::before { content: ""; display: inline-block; width: 10px; height: 10px; border-radius: 3px; background: var(--accent-dot, var(--chart-1, #9281d6)); }
+  .item.local { --accent-dot: var(--sub); }
+  .item.south { --accent-dot: var(--chart-2, #269d84); }
+  #pending { font-size: 13px; color: var(--sub); margin-top: 5px; }
+  figcaption { margin-top: 10px; line-height: 1.55; }
+  .scroll { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; text-align: left; }
+  th, td { border-bottom: 1px solid var(--line); padding: 10px 11px 10px 0; vertical-align: top; }
+  th { color: var(--sub); font-size: 12px; font-weight: 550; }
+  td:last-child, th:last-child { padding-right: 0; }
+  tr:last-child td { border: 0; }
+  td:first-child { width: 24%; font-weight: 570; }
+  .compare td:first-child { width: 19%; }
+  .compare td:nth-child(2) { width: 33%; color: var(--sub); }
+  .steps { list-style: none; padding: 0; counter-reset: step; }
+  .steps li { position: relative; padding: 0 0 17px 40px; counter-increment: step; }
+  .steps li::before { content: counter(step, decimal-leading-zero); display: block; position: absolute; top: 1px; left: 0; font: 550 12px/22px var(--mono); color: var(--sub); }
+  .steps li:not(:last-child)::after { content: ""; position: absolute; top: 26px; bottom: 3px; left: 7px; border-left: 1px solid var(--line); }
+  .steps li:last-child { padding-bottom: 0; }
+  li p { margin-top: 3px; }
+  .steps .check { margin-top: 5px; color: var(--ink); font-size: 13px; }
+  .check b { font: 550 11px/1.4 var(--mono); color: var(--sub); text-transform: uppercase; letter-spacing: .08em; margin-right: 6px; }
+  dl { display: grid; grid-template-columns: minmax(112px, 23%) 1fr; align-items: baseline; gap: 12px 16px; font-size: 14px; }
+  dt { font-weight: 600; }
+  .browser .urlbar { font: 12px/1.5 var(--mono); color: var(--sub); margin-bottom: 16px; border-bottom: 1px solid var(--line); padding-bottom: 12px; }
+  .browser .sections { display: flex; flex-wrap: wrap; gap: 6px 20px; color: var(--sub); font-size: 13px; margin: 13px 0 8px; }
+  .sections b { color: var(--ink); text-decoration: underline; text-underline-offset: 5px; }
+  .browser td, .browser th { font-size: 13px; }
+  .browser td:first-child { width: 20%; }
+  .browser h4 { font-size: 18px; letter-spacing: -.02em; }
+  .browser .sample { padding: 8px 0 0; font-size: 12px; color: var(--sub); border-top: 1px solid var(--line); }
+  .history { grid-template-columns: .85fr 1.15fr; gap: 18px; }
+  .timeline { padding: 0 0 0 7px; margin: 1px 0; list-style: none; font-size: 13px; }
+  .timeline li { border-left: 1px solid var(--line); padding: 0 0 17px 17px; position: relative; }
+  .timeline li::before { content: ""; position: absolute; left: -5px; top: 5px; background: var(--paper); border: 2px solid var(--sub); width: 6px; height: 6px; border-radius: 50%; }
+  .timeline li:first-child::before { border-color: var(--chart-2, var(--good)); background: var(--chart-2, var(--good)); }
+  .timeline li:last-child { border-color: transparent; padding-bottom: 0; }
+  .timeline span { display: block; color: var(--sub); margin-top: 2px; }
+  .diff { align-self: center; font-size: 13px; }
+  .diff .mono { padding: 8px; margin-top: 3px; font-size: 12px; }
+  .del { background: color-mix(in srgb, var(--bad) 10%, transparent); }
+  .add { background: color-mix(in srgb, var(--good) 12%, transparent); }
+  .diff .small { margin: 10px 0 0; font-size: 12px; }
+  details { border-top: 1px solid var(--line); font-size: 14px; margin-top: 15px; }
+  summary { padding: 13px 0 4px; font-weight: 600; }
+  details[open] summary { margin-bottom: 8px; }
+  .sync-demo > .row { flex-wrap: wrap; font-size: 14px; }
+  .sync-demo > .row + .row { padding-top: 10px; margin-top: 10px; border-top: 1px solid var(--line); }
+  .sync-demo .alert { background: color-mix(in srgb, var(--warning, #d69919) 18%, transparent); border-radius: 5px; padding: 2px 7px; }
+  .values { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; margin: 14px 0; }
+  .values div { padding: 10px; border-radius: 5px; background: var(--soft); }
+  .values small { display: block; font-size: 12px; }
+  .values b { display: block; font: 600 20px/1.45 var(--mono); }
+  .sync-demo .interactive { flex-wrap: wrap; gap: 5px; margin-bottom: 10px; }
+  .sync-demo button { padding: 6px 10px; border-radius: 6px; border: 1px solid var(--line); font-size: 13px; }
+  .sync-demo button[aria-pressed=true] { background: var(--ink); color: var(--background, light-dark(#fff, #171b22)); }
+  .api td:first-child { width: 45%; }
+  .builds { gap: 14px; }
+  .builds .cap { display: flex; align-items: center; gap: 7px; }
+  .builds h4 { font: 600 15px/1.5 var(--mono); }
+  .builds ul { list-style: none; padding: 0; margin-top: 12px; }
+  .builds li { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 8px; padding: 7px 0; border-top: 1px solid var(--line); font-size: 13px; color: var(--sub); }
+  .builds .mono { font-size: 13px; color: var(--ink); }
+  .builds li:last-child { padding-bottom: 0; }
+  .gates summary .number { display: inline-block; width: 29px; margin-left: 5px; }
+  .decisions dt { font-family: var(--mono); }
+  .decisions dd { border-top: 1px solid var(--line); padding-top: 12px; }
+  .decisions dd b { display: block; margin-bottom: 3px; }
+  @media(max-width: 650px) {
+    .bar { flex-wrap: wrap; gap: 7px; }
+    nav { flex: 1; display: grid; grid-template-columns: repeat(3, auto); column-gap: 14px; row-gap: 0; }
+    nav a { width: fit-content; padding: 7px 0; }
+    .navrow { align-items: flex-end; gap: 7px; }
+    .navrow .tool { font-size: 12px; }
+    .navrow .tool svg { display: none; }
+    .label { font-size: 10px; }
+    .brand { font-size: 14px; gap: 6px; }
+    .brand b { font-size: 15px; }
+    .chapter { padding-top: 21px; }
+    .intro { font-size: 15px; margin-bottom: 17px; }
+    .cols { grid-template-columns: 1fr; }
+    .demo .cols { gap: 12px; }
+    .demohead { flex-wrap: wrap; gap: 4px; }
+    .box { padding: 14px; }
+    .demo { padding: 12px; }
+    .screen { gap: 10px; }
+    .screen .action { margin-top: 2px; }
+    .steps li { padding-left: 30px; }
+    td { font-size: 13px; overflow-wrap: anywhere; }
+    .compare, .api { display: block; }
+    .compare :is(tbody,tr,td), .api :is(tbody,tr,td) { display: block; }
+    .compare thead, .api thead { display: none; }
+    .compare tr, .api tr { padding: 8px 0; border-top: 1px solid var(--line); }
+    .compare tr td:nth-child(n), .api tr td:nth-child(n) { width: 100%; border: 0; padding: 2px 0; font-size: 14px; }
+    .compare td:nth-child(2)::before { content: "Today: "; }
+    .compare td:nth-child(3)::before { content: "Plan: "; font-weight: 550; }
+    .browser th, .browser td { padding-right: 7px; font-size: 12px; }
+    .browser th:last-child, .browser td:last-child { display: none; }
+    .browser td:nth-child(2) { width: 47%; }
+    .timeline li { padding-bottom: 12px; }
+    dl { grid-template-columns: 1fr; gap: 2px; }
+    dd + dt { margin-top: 10px; }
+  }
+  @media(max-width: 420px) {
+    .label { font-size: 0; gap: 0; }
+    .label::after { content: "Plan"; font-size: 10px; margin-left: 6px; }
+    .navrow { display: block; }
+    .sync-demo button { padding: 6px 8px; }
+    .values div { padding: 7px; }
+    .values small { min-height: 36px; }
+    .navrow .tool { display: none; }
+    .demohead .tool { font-size: 11px; }
+    .demohead { font-size: 11px; }
+  }
+  @media print {
+    :root { color-scheme: light; --ink: #17191b; --sub: #414750; --paper: white; --line: #c7cace; --soft: #f6f6f6; }
+    body { font-size: 10pt; }
+    main { max-width: none; }
+    .navrow, .end, .ready .interactive { display: none !important; }
+    .ready .chapter:not(.active), .chapter { display: block !important; break-before: page; padding-top: 0; }
+    #overview { break-before: auto; }
+    figure, tr, li, .note, .decisions dd { break-inside: avoid; }
+    h3, h4, dt { break-after: avoid; }
+    details::details-content { display: block; content-visibility: visible; }
+    .demo { background-image: none; }
+    #form { display: flex !important; }
+    #added { display: block !important; }
+    #added .item { display: flex !important; }
+    #select, #success, #pending { display: none !important; }
+  }
+</style>
+</head>
+<body>
+<svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="lock" viewBox="0 0 24 24">
+    <g stroke="currentColor" fill="none" stroke-width="1.8" stroke-linecap="round">
+      <rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3M12 14v3"/>
+    </g>
+  </symbol>
+  <symbol id="key" viewBox="0 0 24 24">
+    <path d="M14 14a6 6 0 1 0-4-4L3 17v4h4v-3h3v-3h3zM16 7h.1" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>
+  </symbol>
+  <symbol id="server" viewBox="0 0 24 24">
+    <path d="M3 4h18v6H3zM3 14h18v6H3zM6 7h1m-1 10h1" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>
+  </symbol>
+  <symbol id="desktop" viewBox="0 0 24 24">
+    <path d="M3 4h18v13H3zM9 21h6m-3-4v4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>
+  </symbol>
+</svg>
+<main>
+  <header>
+    <div class="bar">
+      <h1 class="brand">
+        <svg class="mark" aria-hidden="true" viewBox="0 0 24 24"><path d="M2 2H22V22H18V6H6V18H14V22H2ZM10 10H14V14H10Z"/></svg>
+        <b>Aether</b><span class="slash">/</span> Shared workspaces
+      </h1>
+      <span class="label">Release plan</span>
+    </div>
+    <div class="navrow">
+      <nav aria-label="Plan sections">
+        <a href="#overview">Overview</a>
+        <a href="#desktop-flow">Desktop</a>
+        <a href="#admin">Admin web</a>
+        <a href="#versions">History</a>
+        <a href="#sync">Sync</a>
+        <a href="#service">Server API</a>
+        <a href="#repository">Repository</a>
+        <a href="#rollout">Rollout</a>
+        <a href="#decisions">Decisions</a>
+      </nav>
+      <button class="tool interactive" id="read-all" aria-pressed="false" type="button">Read all</button>
+    </div>
+  </header>
+
+  <section class="chapter" id="overview">
+    <h2>One workspace menu, multiple servers</h2>
+    <p class="intro">Admins manage access on a website. In the Aether desktop app, choose <b>Add workspace</b>. Enter the server URL and the API key from that server’s admin.</p>
+
+    <figure>
+      <div class="demo box">
+        <div class="demohead row apart">
+          <span><svg width="15" height="15" aria-hidden="true"><use href="#desktop"/></svg> Desktop example · No network calls</span>
+          <button type="button" class="interactive tool" id="reset">Reset example</button>
+        </div>
+        <div class="cols">
+          <div class="box screen" id="form">
+            <h4>Add workspace</h4>
+            <div>
+              <span class="fieldname">Server URL</span>
+              <div class="field"><svg width="15" height="15" aria-hidden="true"><use href="#lock"/></svg>https://harbor.example</div>
+            </div>
+            <div>
+              <span class="fieldname">API key</span>
+              <div class="field"><svg width="15" height="15" aria-hidden="true"><use href="#key"/></svg>••••••••••••••••</div>
+            </div>
+            <button class="action interactive" id="connect" type="button">Connect <span aria-hidden="true">→</span></button>
+          </div>
+          <div class="box screen" id="select" hidden>
+            <h4>Choose workspaces</h4>
+            <p class="small">Mira on <b>harbor.example</b> has access to two workspaces.</p>
+            <div>
+              <label class="pick"><input type="checkbox" value="Payments" checked>Payments<span class="role">Viewer</span></label>
+              <label class="pick"><input type="checkbox" value="Orders">Orders<span class="role">Editor</span></label>
+            </div>
+            <button class="action interactive" id="add" type="button">Add selected</button>
+          </div>
+          <div class="box screen" id="success" hidden>
+            <h4 tabindex="-1" id="result">Workspace added</h4>
+            <p class="copy">Both servers appear in the menu. Aether keeps each server’s key separate.</p>
+            <p class="copy">Adding Harbor did not change North or your personal workspace.</p>
+            <button class="action interactive" type="button" data-to="desktop-flow">See the desktop flow <span aria-hidden="true">→</span></button>
+          </div>
+          <div class="box" aria-live="polite">
+            <div class="group"><svg width="15" height="15" aria-hidden="true"><use href="#desktop"/></svg>On this device</div>
+            <div class="item local">Personal<span class="role">Local</span></div>
+            <div class="group"><svg width="15" height="15" aria-hidden="true"><use href="#server"/></svg>north.example</div>
+            <div class="item">Payments<span class="role">Editor</span></div>
+            <div class="item">Catalog<span class="role">Viewer</span></div>
+            <div class="group"><svg width="15" height="15" aria-hidden="true"><use href="#server"/></svg>harbor.example</div>
+            <div id="pending" hidden>Not connected yet</div>
+            <div id="added">
+              <div class="item south">Payments<span class="role">Viewer</span></div>
+              <div class="item south">Orders<span class="role">Editor</span></div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <figcaption><span class="interactive">Try Connect with the sample values.</span> Mira can save changes to Payments on North. On Harbor, she can only read the shared copy.</figcaption>
+    </figure>
+
+    <h3>What changes in the first release?</h3>
+    <table class="compare">
+      <thead><tr><th scope="col">Area</th><th scope="col">Aether today</th><th scope="col">Proposed change</th></tr></thead>
+      <tbody>
+        <tr><td>Desktop</td><td>Several local workspaces. One active at a time.</td><td>Open one workspace at a time. Keep all connected workspaces in sync, even when you switch to Personal.</td></tr>
+        <tr><td>Access</td><td>No account or team service.</td><td>One personal key opens all assigned workspaces on its server. Each workspace has its own roles.</td></tr>
+        <tr><td>History</td><td>Up to 20 changed saves per request on this device.</td><td>Keep every change for the life of the workspace. <a href="#versions">Team history</a> shows each shared save separately.</td></tr>
+        <tr><td>Installation</td><td>Desktop and command-line runner.</td><td>Keep the same desktop package. Build the optional server and admin website separately in <a href="#repository">one repository</a>.</td></tr>
+      </tbody>
+    </table>
+    <p class="note"><b>Save shares the change.</b> In a shared workspace, each editor save goes to the team. Personal work and drafts stay private. On reconnect, <a href="#sync">sync each endpoint automatically</a>. A conflict on one endpoint does not block the others.</p>
+  </section>
+
+  <section class="chapter" id="desktop-flow">
+    <h2>Connect without replacing local work</h2>
+    <p class="intro">Keep <b>New workspace…</b> for local work. Add <b>Add workspace…</b> to the same menu and to the command palette. No account is necessary for local work.</p>
+    <ol class="steps">
+      <li><h4>Enter the server URL and API key</h4>
+        <p>Show two fields. Mask the key. Explain that this key connects to Aether, not the APIs the user tests. Accept an HTTPS address such as <code>https://north.example:8443</code>. For the pilot, reject paths other than <code>/</code>, embedded credentials, queries and fragments.</p></li>
+      <li><h4>Check the destination before sending the key</h4>
+        <p>On first use and every reconnect, verify TLS. Call <code>GET /v1/info</code> without a key, cookies or redirects. Check API compatibility. On first use, confirm the host and port and save the instance ID. On later connections, require an exact match before sending the key.</p></li>
+      <li><h4>Choose one or more workspaces</h4>
+        <p>One key lists all assigned workspaces on this server. Show the member name and role for each. Mark existing links as <b>Already added</b>. Do not list other teams. If the list is empty, ask the admin to assign access.</p></li>
+      <li><h4>Add the selection, then open one workspace</h4>
+        <p>Fetch each shared copy into separate local storage. Register each successful link once. Show failed links with <b>Retry</b>. Do not switch away from unsaved work.</p></li>
+      <li><h4>Switch or reconnect</h4>
+        <p>Group entries by server. Show the host, port and workspace beside <b>Save to team</b> and in history. Stop active requests first. Let editors and viewers keep a private draft across switches and restarts. Wait until SQLite confirms the draft. If the switch fails, keep the original workspace open.</p></li>
+    </ol>
+    <h3>What the user sees when something goes wrong</h3>
+    <dl>
+      <dt>Server offline</dt><dd>Show the last successful check. Open the cached copy and allow private drafts. Mark team saves <b>Pending</b>. Automatically retry each endpoint when the server returns.</dd>
+      <dt>Conflicting edits</dt><dd>Show <a href="#sync">Conflict</a> beside the endpoint until the user resolves it. Continue syncing unrelated endpoints. A network failure or denied access is not an edit conflict.</dd>
+      <dt>Wrong or expired key</dt><dd>Ask for a replacement for that server only. Verify the account before reusing any links. Leave all other connections alone.</dd>
+      <dt>Access removed</dt><dd>Lock the affected link if membership ends. If an editor becomes a viewer, keep read access but pause writes. Keep all unsent edits. Explain how to contact the admin.</dd>
+      <dt>Certificate or server ID changed</dt><dd>Block invalid certificates. If the server identity changes, do not send the saved key. Ask the user to verify the new server with its admin.</dd>
+      <dt>New remote changes</dt><dd>Check for changes on open, reconnect and at regular intervals. Update unmodified copies automatically. For an open draft, show <b>Update available</b>. Never overwrite a draft or run the saved request.</dd>
+    </dl>
+    <h3>Disconnect is not delete</h3>
+    <div class="cols">
+      <div><h4>Remove one workspace</h4><p class="copy">Stop sync for this link. Warn about pending saves and drafts. Ask separately before removing local files and private history. Never erase server history. After the last link, keep the server in Connections until the user chooses <b>Forget this server</b>. Retain the key securely. Show only its public ID.</p></div>
+      <div><h4>Forget this server</h4><p class="copy">List all affected links. After confirmation, stop transfers, detach the links and remove the local key. Report keyring failures and offer Retry. Only the website can revoke the key itself.</p></div>
+    </div>
+    <details>
+      <summary>How to recover a link if the workspace list is damaged</summary>
+      <p class="copy">Allow North and Harbor to each have a workspace named Payments. Match a link by HTTPS origin, instance ID, member ID and remote workspace ID. Give each link a unique local ID. Keep local name checks separate.</p>
+      <p class="copy">Store the link, its state and the last successful sync time in the workspace database. Treat <code>workspaces.json</code> as a list that Aether can rebuild. If the list fails, recover the link from SQLite. Keep detached links offline. If ownership is unclear, lock the copy for review. Never assume it is local.</p>
+      <p class="copy">After authentication, check the member and role before using the cache or queue. Do not reuse a local ID for another account. Only the website can rename or archive a shared workspace.</p>
+    </details>
+    <p class="note"><b>Offline limit:</b> revocation stops future server access. It cannot erase copies someone already downloaded. Never send pending edits through a replacement account or to a different server.</p>
+  </section>
+  <section class="chapter" id="admin">
+    <h2>Manage access on the web</h2>
+    <p class="intro">Each server hosts its own admin website at <code>/admin</code>. A North admin cannot manage Harbor. The desktop app has no admin controls.</p>
+
+    <figure>
+      <div class="browser box">
+        <div class="urlbar row apart"><span><svg width="15" height="15" aria-hidden="true"><use href="#lock"/></svg> north.example/admin</span><span>Example</span></div>
+        <div class="row apart"><h4>North · People</h4><span class="small">Server admin</span></div>
+        <div class="sections"><span>Workspaces</span><b>People</b><span>API keys</span><span>Activity</span></div>
+        <div class="scroll">
+          <table aria-label="Example website member list">
+            <thead><tr><th>Member</th><th>Workspace access</th><th>API key</th><th>Last use</th></tr></thead>
+            <tbody>
+              <tr><td>Mira</td><td>Payments · Editor<br>Catalog · Viewer</td><td>New · …42K<br>Old · …19B</td><td>09:40 UTC</td></tr>
+              <tr><td>Jo</td><td>Payments · Editor</td><td>Active · …71P</td><td>10:15 UTC</td></tr>
+              <tr><td>Ravi</td><td>Catalog · Viewer</td><td>Not issued</td><td>Never</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="sample">Member actions: Edit access · Issue or replace key · Revoke key · Disable member</p>
+      </div>
+      <figcaption>Website sketch. Show only a short public key ID after issue. Never show the secret again.</figcaption>
+    </figure>
+
+    <h3>From a new server to the first user</h3>
+    <ol class="steps">
+      <li><h4>Set up the first admin</h4><p>The operator supplies a one-time code. Consume it and create the first admin in one transaction. Only one setup attempt can succeed. Require a password and a second factor. Issue single-use recovery codes. Store Argon2id password hashes and hashed recovery codes. After recovery, end old sessions and reset the second factor.</p></li>
+      <li><h4>Create a workspace and add a person</h4><p>Give the workspace a name. Create a member record. Assign <b>Viewer</b> or <b>Editor</b> for each workspace. Start with no access. Archive unused workspaces instead of deleting their history.</p></li>
+      <li><h4>Issue a personal API key</h4><p>One key covers all current assignments on that server. Changing a role does not require a new key. Show access and expiry before confirmation. Display the new key once. Give the person the server URL and send the key through a private password manager.</p></li>
+      <li><h4>Change or remove access</h4><p>Keep one active key per member. During replacement, show both key IDs and a short expiry deadline for the old key. Allow at most two keys until that deadline. Verify the new key and revoke the old one. Revoke lost keys immediately. Disabling a member invalidates all their keys on this server.</p></li>
+    </ol>
+    <h3>Who can do what?</h3>
+    <dl>
+      <dt>Viewer</dt><dd>Read assigned workspaces, compare revisions and open private drafts. Cannot save to the team. The target API has its own access rules.</dd>
+      <dt>Editor</dt><dd>All viewer actions plus saving shared changes to that workspace. Cannot issue keys or change roles.</dd>
+      <dt>Server admin</dt><dd>Manage workspaces, people, keys and the activity log on the website. Require separate workspace membership for desktop access to content.</dd>
+    </dl>
+    <details>
+      <summary>Website sign-in and API protections</summary>
+      <p class="copy"><b>Separate logins.</b> Check admin access on the server for all management pages and <code>/admin/api/*</code> actions. Use short-lived <code>Secure</code>, <code>HttpOnly</code>, <code>SameSite=Strict</code> session cookies. Reject desktop keys there. Protected <code>/v1/*</code> routes require a desktop bearer key, never an admin cookie.</p>
+      <p class="copy"><b>Protect changes.</b> Check the exact origin and a CSRF token on each browser write. Require fresh authentication and confirmation for key, role, admin and archive changes. Limit failed logins and key attempts. Accept forwarded client addresses only from explicitly trusted proxies.</p>
+      <p class="copy"><b>Protect key display.</b> Serve the website and API over HTTPS from one origin. Escape user text. Set a Content Security Policy of <code>default-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'</code>. Set <code>Cache-Control: no-store</code> on the key page and its JSON response. Never put keys in URLs or browser storage.</p>
+    </details>
+    <p class="note"><b>Admin history:</b> record workspace creation, renames, archives, membership and role changes, key issue, replacement and revocation. Show who did what, when and the result. Filter by workspace, member or date. Link accepted saves to revision IDs. Never record key values, request bodies or private drafts in the audit log.</p>
+  </section>
+
+  <section class="chapter" id="versions">
+    <h2>Every workspace has its own history</h2>
+    <p class="intro">Open <b>Workspace → Change history</b> in Personal, any other local workspace or any workspace on any server. Keep every change for the life of the workspace. No Git setup is necessary.</p>
+    <dl>
+      <dt>On this device</dt><dd>Record each changed save, even offline. Show the time, item and action. Keep Personal, draft checkpoints and private settings on this device.</dd>
+      <dt>Team history</dt><dd>Each changed team save creates one revision when the server accepts it. Viewers and editors can compare all revisions. Only editors can save a reversal. North and Harbor keep separate histories.</dd>
+      <dt>Admin website</dt><dd>Each server keeps a separate <a href="#admin">activity log</a> for workspace, access and key changes. An admin role does not grant access to private saves.</dd>
+    </dl>
+    <h3>Which changes count?</h3>
+    <p class="copy">Track creation, edits, renames, moves, deletions and restores for requests, collections and folders. Keep the same ID after a move or rename. Record a deletion without erasing earlier revisions.</p>
+    <p class="copy">Record changes to environments, variables, settings and saved examples only on this device. Omit secrets and response bodies. Keep request sends in the separate, optional send history. Turning it off must not erase change history. Personal and other local workspaces never queue transfers.</p>
+    <h3>Example: two saves, two team revisions</h3>
+    <p class="copy" style="margin-bottom:14px">Jo changes the limit from 25 to 40 and saves. Jo then changes it to 50 and saves again. Mira can inspect both steps, including the intermediate value of 40.</p>
+    <figure>
+      <div class="box">
+        <div class="row apart" style="flex-wrap:wrap;margin-bottom:16px"><b>North / Payments</b><span class="small">Team history · Example</span></div>
+        <div class="cols history">
+          <ol class="timeline">
+            <li><b>r13 · Jo · 10:15 UTC</b><span>Change limit from 40 to 50</span></li>
+            <li><b>r12 · Jo · 10:12 UTC</b><span>Change limit from 25 to 40</span></li>
+            <li><b>r11 · Mira · 09:40 UTC</b><span>Set the limit to 25</span></li>
+          </ol>
+          <div class="diff">
+            <span class="cap">Compare r12 → r13</span>
+            <div class="mono del">− GET /payments?limit=40</div>
+            <div class="mono add">+ GET /payments?limit=50</div>
+            <p class="small">One request changed. Restoring r12 creates a private draft. It does not replace r13.</p>
+          </div>
+        </div>
+      </div>
+      <figcaption>Show the server time, author, action and affected items. Filter by request or compare any two saved revisions.</figcaption>
+    </figure>
+
+    <h3>How Save works</h3>
+    <ol class="steps">
+      <li><h4>Make the destination clear</h4><p>Show <b>Save to team</b> for editors in a shared workspace. Ctrl+S does the same. A confirmed rename, move or deletion also counts as a save. Typing, autosave and private drafts never trigger a transfer.</p></li>
+      <li><h4>Record one change</h4><p>Check only the changed shared fields. Block unsafe values and keep the draft. Save valid changes locally and start sync without a separate Publish step. An unchanged save creates no revision.</p></li>
+      <li><h4>Keep the order offline</h4><p>Keep pending saves across restarts. On reconnect, verify the server, member and access. Automatically send the oldest save for each endpoint first. Keep later saves for that endpoint in order.</p></li>
+      <li><h4>Restore without rewriting history</h4><p>Open an older request as a private draft. Restore never sends a request. Keep the original item ID and compare the draft with the current version. An editor can save the reversal as r14 without erasing r13. Only <b>Save as copy</b> assigns a new ID.</p></li>
+    </ol>
+    <p class="copy">If two people change the same endpoint, <a href="#sync">compare both versions</a>. Keep pending edits in local history, even if the user chooses the server version.</p>
+    <h3>Deleted items stay in history</h3>
+    <p class="copy">Find deleted items in workspace history, even after clearing Trash. Local Trash and Undo still work as before. A shared deletion leaves a dated marker with its own version. For a shared deletion, Undo opens a private draft. It does not cancel a queued deletion or silently restore anything.</p>
+    <p class="copy">To restore a deleted item, an editor confirms the destination and saves against the latest deletion marker. Use the same item ID. If the parent no longer exists, choose a valid parent or explicitly restore the parent first.</p>
+    <details>
+      <summary>Upgrade local history from SQLite v2 to v3</summary>
+      <p class="copy"><b>Preserve old work.</b> Back up each database. In one transaction, mark existing workspaces as local, including Personal. Import all remaining <code>revisions</code> into <code>change_history</code> in order. Keep item IDs, times and revision numbers. Add a starting entry for items without history. Never upload this migration. Verify counts before committing. On failure, roll back and keep the original database.</p>
+      <p class="copy"><b>Keep every event.</b> Use an increasing sequence number, item type and ID, action, time, author and safe change data. Page by sequence, with an index on item ID and sequence. Remove the 20-version read and write limits and the purge rule. Previously purged versions cannot return.</p>
+      <p class="copy"><b>Save together.</b> Send a separate event for each changed Save, move, rename, deletion and restore to the storage worker. Commit the local copy, history event and any pending transfer in one SQLite transaction. Preserve each event’s content on retry, not just its ID. If storage fails, show <b>Not saved</b>, keep the draft and send nothing.</p>
+      <p class="copy"><b>Keep private data out.</b> Use the same checks on import and new entries. Omit secrets and response bodies. Record only the action and safe metadata for private settings, variables and examples. Keep the history view independent of the current request list.</p>
+    </details>
+    <p class="note"><b>History never depends on Git.</b> If the team adds Git later, disconnecting the repository must not remove workspace history.</p>
+  </section>
+
+  <section class="chapter" id="sync">
+    <h2>Each endpoint syncs independently</h2>
+    <p class="intro">After reconnecting, Aether syncs all linked workspaces automatically. If two people changed the same request, only that endpoint waits for review.</p>
+    <figure>
+      <div class="box sync-demo">
+        <div class="row apart"><b>North / Payments</b><span class="small">2 synced · 1 conflict</span></div>
+        <div class="row apart"><span class="mono">GET /payments</span><strong class="alert">⚠ Conflict</strong></div>
+        <div class="row apart"><span class="mono">gRPC GetBalance</span><span>✓ Synced</span></div>
+        <div class="row apart"><span class="mono">WS /events</span><span>✓ Synced</span></div>
+        <details open>
+          <summary>Review conflict · GET /payments</summary>
+          <p class="copy">Mira saved twice offline. Jo changed the limit to 50 and added a header on North. Review Mira’s first save before the second.</p>
+          <div class="values">
+            <div><small>Original · r12</small><b>40</b></div>
+            <div><small>Your save 1</small><b>60</b></div>
+            <div><small>Server · Jo · r13</small><b>50</b></div>
+          </div>
+          <p class="small" style="margin-bottom:12px"><b>Save 2 · Pending review</b> · Mira changed 60 to 75. Jo’s new header stays in both comparisons.</p>
+          <div class="interactive" role="group" aria-label="Preview a conflict resolution">
+            <button type="button" aria-pressed="true">Use server</button>
+            <button type="button" aria-pressed="false">Keep mine</button>
+            <button type="button" aria-pressed="false">Merge</button>
+          </div>
+          <p class="copy interactive" id="outcome" aria-live="polite">Use 50 for save 1. Keep 60 in local history. Compare save 2 against 50 before sending anything.</p>
+        </details>
+      </div>
+      <figcaption>Example only. Select an option to preview its effect. Nothing leaves this page.</figcaption>
+    </figure>
+
+    <h3>What the user sees</h3>
+    <dl>
+      <dt>While offline</dt><dd>Mark each endpoint with a queued save as <b>Pending</b>. Keep drafts private. After reconnecting, show <b>Syncing</b>, then <b>Synced</b> when the server confirms the save.</dd>
+      <dt>On conflict</dt><dd>Show <b>Conflict</b> on the request row and editor tab. Select the workspace conflict count to list affected endpoints. Show the original, local and server values, authors and times. Mask sensitive fields.</dd>
+      <dt>During review</dt><dd>List all pending saves for the item in order. For each save, show what changed from its own starting copy. Apply only that change to the latest server copy for review. Show the full result. Never replay an old copy over newer changes.</dd>
+      <dt>One choice per save</dt><dd><b>Use server</b> keeps that save in local history only. <b>Keep mine</b> takes the local edit. <b>Merge</b> opens a private draft. Confirm each result separately. Never combine saves or run the request.</dd>
+      <dt>After each choice</dt><dd>Check access and the latest version again. If it changed, refresh the comparison. Give a revised write a new operation ID. Wait for confirmation before reviewing the next saved change against the result. Pause later saves only for this item, including any added during review. Resume automatic sync when the review queue is empty.</dd>
+    </dl>
+    <p class="note"><b>Review later is safe.</b> Closing the comparison keeps the conflict and both copies across restarts. If someone deleted the endpoint, show the deletion. Never recreate it automatically.</p>
+    <h3>What happens when I switch workspaces?</h3>
+    <p class="copy">While Aether runs, North and Harbor can sync in the background, even when Personal is open. Show pending and conflict counts beside each workspace. If North goes offline, retry North with increasing delays. Do not delay Harbor.</p>
+    <details>
+      <summary>Queue order, locks and late replies</summary>
+      <p class="copy">Keep a queue per link and saved item ID, not per URL or protocol. Store each operation ID, base version, original shared fields and exact edit in SQLite. Send one operation at a time per item. Wait only for required parent changes. Keep independent work moving.</p>
+      <p class="copy">Use a bounded pool of background workers. Route active workspace writes through its existing storage worker. For an inactive workspace, acquire its exclusive <code>workspace.lock</code> before processing a batch. If busy, show <b>Waiting for workspace</b> and retry. Never open a second writer. Finish or hand off the batch before switching ownership.</p>
+      <p class="copy">Match replies by link, connection generation, item, operation and attempt. Ignore stale replies. Commit the returned version and removal of just that operation together. Use the confirmed version as the base only for the next dependent save on this item. Keep later edits intact. Save review progress across restarts. If a reply is lost, <a href="#service">retry the same operation</a>.</p>
+    </details>
+  </section>
+
+  <section class="chapter" id="service">
+    <h2>Keep each server independent</h2>
+    <p class="intro">Run one small service per server. It serves the admin website and the desktop API. Give each instance its own database. No central account or cross-server relay is necessary.</p>
+    <div class="cols">
+      <div class="box">
+        <span class="cap">On the device</span>
+        <h4>Aether desktop · Rust + Rune</h4>
+        <p class="copy">One key per member and server. Give each workspace a separate ID, cache, database, writer lock and keyring namespace.</p>
+      </div>
+      <div class="box">
+        <span class="cap">On each server</span>
+        <h4>Website + API + database</h4>
+        <p class="copy">One Rust service with browser pages at <code>/admin</code> and JSON at <code>/v1</code>. Use a private PostgreSQL database for concurrent updates and backups.</p>
+      </div>
+    </div>
+    <h3>What crosses the network?</h3>
+    <dl>
+      <dt>All items</dt><dd>Share only the versioned <code>SharedItem</code> fields. Include a stable ID, type, name, description and <code>parent_id</code>. Give collections and folders IDs. The desktop derives paths from parents. A folder rename never rewrites child versions.</dd>
+      <dt>Authentication</dt><dd>Allow only the scheme, public header or query name and variable references in request and folder auth. Never send resolved values. Inherit from the nearest configured parent. Explicit <b>No auth</b> stops inheritance. Ask the user to bind missing values locally.</dd>
+      <dt>HTTP</dt><dd>Share the method, URL template, parameters, safe headers, GraphQL flag, timeout and HTTP version. Allow empty, JSON, raw text, form and text-only multipart bodies. Reject binary or file parts on team Save. Keep redirect and cookie settings local.</dd>
+      <dt>gRPC</dt><dd>Share the endpoint, method, timeout, safe metadata and message template. Bind the method locally before use. Never transfer descriptors, proto files or their paths.</dd>
+      <dt>WebSocket</dt><dd>Share the endpoint, safe headers, timeout, encoding and outgoing message template. Never sync connections, event logs or received frames.</dd>
+      <dt>Private data</dt><dd>Keep environments, collection variables, credentials, scripts, files, cookies, certificates, tabs, send history, responses, examples and device settings on the device.</dd>
+      <dt>Local bindings</dt><dd>Store file and proto paths, scripts, proxy and certificate settings separately by workspace and item ID. Preserve them on download. Require review before using local credentials, files or scripts with a changed destination or parent.</dd>
+      <dt>Both directions</dt><dd>Build the transfer from allowed fields, never from a whole <code>Request</code>, <code>Workspace</code> or SQLite file. Validate sizes, types, IDs, references and allowed fields on both sides. Reject unknown fields and known literal credentials, including in bodies and messages. Show what Save shares. Checks cannot find every secret in free text. Never execute downloaded data.</dd>
+    </dl>
+
+    <h3>Proposed desktop API</h3>
+    <p class="small">Paths below start at <code>/v1</code>. The server checks the current key, member, role and workspace on every protected call.</p>
+    <table class="api">
+      <thead><tr><th>Request</th><th>Result</th></tr></thead>
+      <tbody>
+        <tr><td><code>GET /info</code></td><td>Public, permanent instance ID, name and supported API versions. No credentials. If versions do not overlap, pause sync and explain which side needs an upgrade.</td></tr>
+        <tr><td><code>GET /workspaces</code></td><td>Current member and permitted workspaces with roles and latest revision IDs.</td></tr>
+        <tr><td><code>GET /workspaces/{id}</code></td><td>Latest shared copy, workspace history position and a version for each item. Use the workspace <code>ETag</code> for conditional reads only.</td></tr>
+        <tr><td><code>GET /workspaces/{id}/revisions</code></td><td>Page through all revisions by author, time and action. Append <code>/{revision}</code> to read one copy for comparison.</td></tr>
+        <tr><td><code>GET /workspaces/{id}/items/{itemId}</code></td><td>Read the current item and its own <code>ETag</code> for comparison. Return a versioned deletion marker for a removed item.</td></tr>
+        <tr><td><code>PUT /workspaces/{id}/items/{itemId}</code></td><td>Create a new item with <code>If-None-Match: *</code> and a client-generated ID. Never reuse a deleted ID for creation.</td></tr>
+        <tr><td><code>PATCH /workspaces/{id}/items/{itemId}</code></td><td>Use <code>If-Match</code> with the item version for edits, renames and moves. An explicit <code>restore</code> operation requires the deletion marker’s version and a valid parent.</td></tr>
+        <tr><td><code>DELETE /workspaces/{id}/items/{itemId}</code></td><td>Use <code>If-Match</code>. Keep a versioned deletion marker and all revisions. Reject a nonempty folder with <code>409</code>. Move or delete its children explicitly first.</td></tr>
+      </tbody>
+    </table>
+
+    <details open>
+      <summary>How the server accepts a change exactly once</summary>
+      <ol class="steps">
+        <li><h4>Check permission on every attempt</h4><p>Only editors can write. Validate the request and its unique operation ID. Return <code>401</code> for an invalid, expired or revoked key. Return <code>403</code> for a viewer’s write. Return the same <code>404</code> for missing and unassigned workspaces.</p></li>
+        <li><h4>Check for a retry before checking the item version</h4><p>In one database transaction, reserve or find the operation by workspace, member and <code>operation_id</code>. Compare the method, item ID, condition and canonical content. An exact retry returns the original status, item version and revision, even after a lost reply. Return <code>409</code> for different input under the same ID.</p></li>
+        <li><h4>Check only the affected item</h4><p>Use its own <code>ETag</code>, not the workspace revision. Return <code>412</code> if the condition fails. Return <code>409</code> for missing or deleted parents and cycles. Show blocked moves for review. Reject invalid names. Check parent and child rules under the same transaction locks, including concurrent moves and deletes.</p></li>
+        <li><h4>Commit the result</h4><p>Write the item, new version, immutable workspace revision, audit event and operation result together. Return the new item version and revision ID. An unchanged item creates no revision. Each changed, accepted save gets its own revision.</p></li>
+      </ol>
+      <p class="copy"><b>On 412:</b> fetch the latest item. Compare the complete canonical shared content, including parent and deletion state. If identical, record <b>Already current</b> without a duplicate write. Otherwise, <a href="#sync">show the conflict</a>. Never force a write or discard a later save.</p>
+    </details>
+    <details>
+      <summary>Server identity and key storage</summary>
+      <p class="copy"><b>Server.</b> Create the instance ID once in PostgreSQL. Keep it across upgrades. Use a unique membership per member and workspace. Issue random 256-bit keys with public IDs. Store only a SHA-256 verifier for each random key, plus its public ID, member, expiry and revocation state. Check them on every call. See <a href="#admin">admin sign-in and key replacement</a>.</p>
+      <p class="copy"><b>Desktop.</b> Use a separate HTTPS client without cookies or redirects. Run the <a href="#desktop-flow">identity check</a> before attaching a key. Send it only in the authorization header to the verified origin. Never include keys in requests under test, SQLite, exports, logs or reports.</p>
+      <p class="copy"><b>Device storage.</b> Give each server account a separate keyring entry such as <code>server:&lt;local-connection-id&gt;</code>, distinct from workspace secrets. Use macOS Keychain or Linux Secret Service. On Windows or without secure storage, keep the key in memory only. Ask again next session.</p>
+    </details>
+  </section>
+
+  <section class="chapter" id="repository">
+    <h2>One repository, two builds</h2>
+    <p class="intro">Keep Aether and the server in the same repository. Desktop users can still work offline without installing a database server, Docker or Node.js.</p>
+    <figure>
+      <div class="cols builds">
+        <div class="box">
+          <span class="cap"><svg width="16" height="16" aria-hidden="true"><use href="#desktop"/></svg> Desktop + CLI</span>
+          <h4>./Cargo.toml</h4>
+          <ul>
+            <li><span class="mono">desktop/</span>Rune app and rune-run</li>
+            <li><span class="mono">model/</span>Local data types</li>
+            <li><span class="mono">storage/</span>SQLite and keyring</li>
+            <li><span class="mono">transport/</span>HTTP requests</li>
+            <li><span class="mono">protocol-client/</span>gRPC and WebSocket</li>
+            <li><span class="mono">shared/</span>New · API types</li>
+            <li><span class="mono">sync-client/</span>New · Background sync</li>
+          </ul>
+        </div>
+        <div class="box">
+          <span class="cap"><svg width="16" height="16" aria-hidden="true"><use href="#server"/></svg> Server + admin website</span>
+          <h4>server/Cargo.toml</h4>
+          <ul>
+            <li><span class="mono">src/</span>Rust, Axum and SQLx</li>
+            <li><span class="mono">admin/</span>React, TypeScript and Vite</li>
+            <li><span class="mono">migrations/</span>PostgreSQL schema</li>
+            <li><span class="mono">Cargo.lock</span>Server dependencies</li>
+            <li><span class="mono">Dockerfile</span>Server and website</li>
+            <li><span class="mono">compose.yaml</span>Self-hosted setup</li>
+            <li><span class="mono">../shared/</span>Same API types</li>
+          </ul>
+        </div>
+      </div>
+      <figcaption>Proposed layout. Server paths start at <code>server/</code>. Only the API types and validation rules cross the build boundary.</figcaption>
+    </figure>
+
+    <h3>What depends on what?</h3>
+    <dl>
+      <dt>Shared format</dt><dd>Add <code>shared/</code> and <code>sync-client/</code> to the root Cargo workspace. Keep <code>shared/</code> independent of the desktop model, UI, network and database. Both builds use its versioned <a href="#service">API types and checks</a>.</dd>
+      <dt>Desktop</dt><dd>The desktop maps local models to shared items. Its background workers call <code>sync-client/</code>, which uses <code>shared/</code> and a dedicated HTTP client. Never use the request runner’s credentials or cookies for sync. Keep <code>rune-run</code> stateless.</dd>
+      <dt>Server</dt><dd>Set <code>exclude = ["server"]</code> in the root workspace. Use a separate manifest and lockfile, with a path dependency on <code>../shared</code>. Build the website from its own lockfile. Serve its static files and API from the same HTTPS origin.</dd>
+    </dl>
+
+    <h3>Two release paths</h3>
+    <dl>
+      <dt>Desktop + CLI</dt><dd>Keep both binaries at the version in <code>desktop/Cargo.toml</code>. Reserve stable <code>v*</code> GitHub releases and <b>Latest</b> for desktop packages. Keep the signed update manifests, native installers and portable archives for Linux, macOS and Windows.</dd>
+      <dt>Server + website</dt><dd>Use a separate workflow for <code>server-v*</code> tags. Publish a versioned container image, not a GitHub release. Build from the repository root so Docker can read <code>shared/</code>. Copy only the server, migrations and built website into the runtime image. Run PostgreSQL privately with Docker Compose.</dd>
+    </dl>
+    <details>
+      <summary>Source files, builds and compatibility checks</summary>
+      <p class="copy"><b>Desktop files.</b> Update the menu in <code>desktop/src/navigation.rs</code>, switch rules in <code>desktop/src/state/workspaces.rs</code> and history in <code>desktop/src/state/versions.rs</code>. Keep disk and keyring work in <code>desktop/src/persistence.rs</code> workers. Update <code>storage/src/registry.rs</code> and <code>storage/src/lib.rs</code> for links and history.</p>
+      <p class="copy"><b>Separate test jobs.</b> Run both builds when <code>shared/</code> changes. Keep <code>scripts/test.sh</code> independent of Node and PostgreSQL. Use runtime SQLx queries and static files so server unit tests need neither a live database nor a website build. Run migration and browser tests in isolated jobs.</p>
+      <p class="copy"><b>Distribution.</b> Check <code>scripts/package-licenses.py</code> against the desktop dependency list. Exclude server-only packages. Verify the version check, update download and signatures against release fixtures. Test the previous desktop with the new server and the reverse.</p>
+    </details>
+    <p class="note"><b>Why separate releases?</b> Installed desktops look for update files in the latest GitHub release. Publishing a server there could break updates. See the <a href="#rollout">nine release checks</a>.</p>
+  </section>
+
+  <section class="chapter" id="rollout">
+    <h2>Build and test in five stages</h2>
+    <p class="intro">Prove that one desktop can read two servers safely before enabling shared writes. These are planned checks, not test results.</p>
+    <ol class="steps">
+      <li><h4>Define the shared fields and prepare test data</h4>
+        <p>Set up the <a href="#repository">two builds</a>. Define the API types, allowed fields and item operations. Prepare two fake servers with identical workspace names and IDs but different roles, content and keys.</p>
+        <p class="check"><b>Pass when</b>Each protocol keeps its template after a round trip. Credentials, environment settings, proto paths and response data never cross the network.</p></li>
+      <li><h4>Build the server and admin website</h4>
+        <p>Set up the database and first admin. Add workspace and member management, roles, key issue, expiry, replacement, revocation and activity history. Add the read API and server-side permission checks.</p>
+        <p class="check"><b>Pass when</b>One key gives Mira Editor rights in Payments and Viewer rights in Catalog on North. It cannot open Harbor or admin pages. A revoked key fails on the next call.</p></li>
+      <li><h4>Connect the desktop in read-only mode</h4>
+        <p>Add the URL and key form, workspace selection, grouped menu, local links, secure key storage and disconnect controls. Add change history to every workspace. Test restart, timeouts, stale replies and failed switches.</p>
+        <p class="check"><b>Pass when</b>After 25 changes, a move, deletion and restart, the first revision remains readable. Offline drafts survive restart. North and Harbor keep separate histories for Payments. A North outage does not interrupt Harbor or Personal.</p></li>
+      <li><h4>Sync each explicit Save</h4>
+        <p>Add the write API and background queues. Test two changed saves online and two offline, with a restart and a lost reply. Then edit the same request on two devices. Queue unrelated gRPC and WebSocket saves. Test two request IDs sharing a URL, remote deletion and access loss.</p>
+        <p class="check"><b>Pass when</b>The four saves arrive once each in endpoint order. Reconnect needs no confirmation. Only the disputed item shows Conflict after restart. Other items sync. A second concurrent edit reopens review. Revoked access blocks reads and writes. Opening a draft or previewing a restore sends nothing.</p></li>
+      <li><h4>Pilot with one team, then widen access</h4>
+        <p>Start with opt-in connections. Verify backups and recovery in isolation. Review access controls and shared fields independently. Document admin recovery, key loss and server upgrades before wider use.</p>
+        <p class="check"><b>Pass when</b>The team can restore a backup, revoke access and pause sync without losing pending saves or personal work.</p></li>
+    </ol>
+    <h3>Nine release checks from the review</h3>
+    <p class="copy">Open each check for the test and the required result. The numbers match the review findings.</p>
+    <div class="gates">
+      <details>
+        <summary><span class="number">B1</span> Desktop updates still work after a server release</summary>
+        <p class="copy">Simulate a <code>server-v*</code> image release. The latest GitHub release must still point to desktop update files. Verify installation and signed updates on all three platforms. Check that the packaged <code>rune-run --version</code> matches the desktop version. See <a href="#repository">release paths</a>.</p>
+      </details>
+      <details>
+        <summary><span class="number">B2</span> Retries do not create extra revisions</summary>
+        <p class="copy">Simulate a lost reply for each create, edit, move, delete and restore. Repeat the <a href="#service">same operation</a>. Expect the original item version and revision once. Changed input with the same ID must return <code>409</code>. Rename a parent during a child edit. Both changes must survive without a false conflict.</p>
+      </details>
+      <details>
+        <summary><span class="number">B3</span> Shared templates keep local data private</summary>
+        <p class="copy">Test all three protocols with synthetic credentials, file parts, proto paths, proxies, scripts and certificates. Inspect outbound data. Test invalid data against the server validator too. Reject unsafe fields. After download, confirm that local bindings remain intact and a changed target needs approval. See <a href="#service">shared fields</a>.</p>
+      </details>
+      <details>
+        <summary><span class="number">B4</span> A second offline save cannot undo a conflict choice</summary>
+        <p class="copy">Run the <a href="#sync">two-save example</a>. Choose 50 for save 1. Restart. Save 2 must still wait for review. Keep Jo’s header and both local entries. Accept both edits in a separate run and expect two revisions. Delete the remote item and parent. No retry may restore them automatically.</p>
+      </details>
+      <details>
+        <summary><span class="number">B5</span> History survives upgrades, deletion and restart</summary>
+        <p class="copy">Upgrade a v2 copy with 20 revisions and an unversioned folder. Add 25 saves, rename, move, delete, empty Trash and restart. Page through the original 20, the folder baseline and every new event. Confirm that a <a href="#versions">reversal</a> retains the item ID and earlier versions. Interrupt an upgrade and verify rollback.</p>
+      </details>
+      <details>
+        <summary><span class="number">B6</span> Two servers can each have a Payments workspace</summary>
+        <p class="copy">Damage the test registry and recover both <a href="#desktop-flow">links</a> with separate accounts, roles and queues. Save a viewer’s private draft, switch to Personal and check both servers still sync. Simulate a busy writer lock. Only that link waits. No viewer draft leaves the device.</p>
+      </details>
+      <details>
+        <summary><span class="number">B7</span> A different server never receives the saved key</summary>
+        <p class="copy">Change the fake instance ID at the same origin. Reconnect. Only the public <code>/v1/info</code> call may occur, with no authorization header. Verify separate keyring entries for server accounts and variables. Test <a href="#desktop-flow">Forget this server</a> and a failed key removal followed by Retry.</p>
+      </details>
+      <details>
+        <summary><span class="number">B8</span> Admin sessions and desktop keys stay separate</summary>
+        <p class="copy">Race two setup attempts. Only one can succeed. Test recovery code reuse, key replacement, expiry and revocation. Reject swapped login methods and browser writes without a valid origin and CSRF token. Verify no caching of key responses. Compare unknown and unassigned workspace responses. See <a href="#admin">admin protections</a>.</p>
+      </details>
+      <details>
+        <summary><span class="number">B9</span> Each build works on its own</summary>
+        <p class="copy">Build and test the desktop without Node or PostgreSQL. Check that server-only dependencies do not enter desktop packages or license lists. Run <code>cargo test --locked --manifest-path server/Cargo.toml</code> without web assets. Build the server image from a clean checkout and verify it serves <code>/admin</code> and <code>/v1/info</code>. See the <a href="#repository">repository layout</a>.</p>
+      </details>
+    </div>
+    <details open>
+      <summary>Release checks and fallback</summary>
+      <p class="copy">Use synthetic keys, temporary data directories and isolated test fixtures. Run <code>scripts/test.sh</code> and the Linux <code>scripts/test.sh --ui --keyring</code> suite. Add server tests and browser tests for the admin flows.</p>
+      <p class="copy">Test the desktop on Linux, macOS and Windows. Verify keyboard access, narrow windows, keyring failure, version mismatch, offline startup and upgrades from a local-only installation.</p>
+      <p class="copy">Inspect test traffic, logs, exports and local databases for leaked keys. Confirm that redirects, a second server and the target API never receive another server’s credentials.</p>
+      <p class="copy"><b>Fallback:</b> disable writes first. Keep reads and drafts available where permitted. Disable remote connections if isolation fails. Preserve local files. Restore the server from a verified backup if necessary. Recheck revoked keys before reopening access.</p>
+    </details>
+    <p class="note"><b>Before the pilot:</b> assign a server operator. Test storage growth and backup recovery for lifetime history. If storage fills, report the failure and keep drafts. Never silently drop old revisions. Set key lifetimes and audit log limits separately from workspace history.</p>
+  </section>
+
+  <section class="chapter" id="decisions">
+    <h2>Five decisions for the first release</h2>
+    <p class="intro">Admins manage access on the website. Users connect from Aether with a server URL and an API key. Each server keeps its own data and permissions.</p>
+    <dl class="decisions">
+      <dt>1A · History</dt>
+      <dd><b>Keep every change for the life of the workspace.</b>Personal and shared workspaces keep separate histories. No age limit or version cap applies. Restoring a version never erases later changes.</dd>
+      <dt>2A · Access</dt>
+      <dd><b>One personal key opens all assigned workspaces on one server.</b>The admin can grant different roles in each workspace. A second server requires its own key.</dd>
+      <dt>3B · Save</dt>
+      <dd><b>Share each explicit Save.</b>Two changed saves that the server accepts create two team revisions. Never combine pending saves. No separate Publish step. Typing and private draft checkpoints stay on the device.</dd>
+      <dt>4C · Scope</dt>
+      <dd><b>Share HTTP, gRPC and WebSocket templates.</b>Include collections and folders. Keep all environment settings, credentials, response data and live sessions private.</dd>
+      <dt>5A · Offline</dt>
+      <dd><b>Keep cached copies and allow local drafts.</b>Users can open a previously loaded workspace and edit a draft without a connection. Show the last successful sync time.</dd>
+    </dl>
+    <h3>Confirmed: automatic sync per endpoint</h3>
+    <p class="copy">Sync saved requests in all connected workspaces, not just the open one. After reconnecting, show <a href="#sync">Conflict</a> only where edits compete. Review each pending save there in order. Other endpoints continue without a prompt.</p>
+    <h3>Proposed implementation</h3>
+    <p class="copy">Keep <a href="#repository">two builds in one repository</a>. Start with a self-hosted server. An official cloud service remains an open question. The desktop does not need one.</p>
+    <p class="note"><b>Example:</b> Jo saves a limit of 40 and then 50. Mira can see both revisions after sync. <a href="#versions">Compare the two saves</a> or <a href="#rollout">see the release checks</a>.</p>
+  </section>
+  <footer class="end">
+    <span class="small" id="position">Aether · Release plan</span>
+    <a class="jump interactive" id="next" href="#desktop-flow">Desktop →</a>
+  </footer>
+</main>
+
+<script>
+  const get = id => document.getElementById(id);
+  const links = [...document.querySelectorAll('nav a')];
+  const chapters = [...document.querySelectorAll('.chapter')];
+  const all = get('read-all');
+  const next = get('next');
+
+  function show(id, focus = false) {
+    const full = id === 'all';
+    const index = Math.max(0, chapters.findIndex(chapter => chapter.id === id));
+    chapters.forEach((chapter, i) => {
+      chapter.classList.toggle('active', full || i === index);
+      if (!full && i === index) links[i].setAttribute('aria-current', 'page');
+      else links[i].removeAttribute('aria-current');
+    });
+    all.setAttribute('aria-pressed', String(full));
+    all.textContent = full ? 'One section' : 'Read all';
+    get('position').textContent = full ? 'Aether · Release plan' : 'Section ' + (index + 1) + ' of ' + chapters.length;
+    const target = full || index + 1 === links.length ? 0 : index + 1;
+    next.href = links[target].hash;
+    next.textContent = target ? 'Next: ' + links[target].textContent + ' →' : 'Back to overview ↑';
+    if (focus) {
+      links[index].focus({preventScroll: true});
+      window.scrollTo(0, 0);
+    }
+  }
+
+  document.querySelectorAll('a[href^="#"], [data-to]').forEach(link => {
+    link.addEventListener('click', event => {
+      event.preventDefault();
+      show(link.dataset.to || link.hash.slice(1), true);
+    });
+  });
+  all.addEventListener('click', () => show(all.getAttribute('aria-pressed') === 'true' ? 'overview' : 'all'));
+  show(location.hash.slice(1));
+
+  const picks = [...document.querySelectorAll('#select input')];
+  function example(stage) {
+    for (const id of ['form', 'select', 'success']) get(id).hidden = stage !== id;
+    get('pending').hidden = stage === 'success';
+    get('added').hidden = stage !== 'success';
+    if (stage === 'form') {
+      picks.forEach(input => input.checked = input.defaultChecked);
+      get('add').disabled = false;
+    }
+    if (stage === 'select') picks[0].focus({preventScroll: true});
+    if (stage === 'success') {
+      const count = picks.filter(input => input.checked).length;
+      picks.forEach((input, i) => get('added').children[i].hidden = !input.checked);
+      get('result').textContent = count === 1 ? 'Workspace added' : 'Two workspaces added';
+      get('result').focus({preventScroll: true});
+    }
+  }
+  get('reset').addEventListener('click', () => example('form'));
+  get('connect').addEventListener('click', () => example('select'));
+  get('add').addEventListener('click', () => example('success'));
+  get('select').addEventListener('change', () => get('add').disabled = !picks.some(input => input.checked));
+  example('form');
+
+  const options = document.querySelectorAll('.sync-demo button');
+  const outcomes = [
+    get('outcome').textContent,
+    'Confirm 60 for save 1 and keep Jo’s header. After the server accepts 60, review 75 separately. Accepting both creates two revisions.',
+    'Edit save 1 in a private draft. For example, choose 55 and keep Jo’s header. After confirmation, compare save 2 against 55.'
+  ];
+  options.forEach((option, index) => option.addEventListener('click', () => {
+    options.forEach(button => button.setAttribute('aria-pressed', String(button === option)));
+    get('outcome').textContent = outcomes[index];
+  }));
+
+  document.documentElement.classList.add('ready');
+</script>
+</body>
+</html>

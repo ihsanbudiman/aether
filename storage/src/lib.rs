@@ -4,15 +4,17 @@
 
 #![forbid(unsafe_code)]
 
+mod history;
 mod registry;
+pub use history::Change;
 #[cfg_attr(target_os = "macos", path = "keychain.rs")]
 mod secrets;
 pub use registry::{
-    DEFAULT_WORKSPACE, Registry, WorkspaceInfo, create_and_open_workspace, create_workspace,
-    remove_workspace, remove_workspace_after_close, rename_workspace, secret_key,
-    set_last_workspace, workspace_dir, workspace_name,
+    DEFAULT_WORKSPACE, Registry, WorkspaceInfo, create_and_open_workspace, create_linked_workspace,
+    create_workspace, remove_workspace, remove_workspace_after_close, rename_workspace, secret_key,
+    set_last_workspace, workspace_dir, workspace_link, workspace_name,
 };
-pub use secrets::{delete_secret, get_secret, set_secret};
+pub use secrets::{delete_secret, find_secret, get_secret, set_secret};
 
 use model::Workspace;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
@@ -144,18 +146,7 @@ impl Store {
     fn open_locked(dir: &Path, lock: WriterLock) -> Result<Self, String> {
         // The override may be an existing shared directory. Create the database
         // itself with private permissions before SQLite opens it.
-        // macOS aliases /var and /tmp under /private. Expand only these system
-        // paths so SQLite NOFOLLOW still rejects links inside the workspace.
-        #[cfg(target_os = "macos")]
-        let path = if dir.starts_with("/var") || dir.starts_with("/tmp") {
-            Path::new("/private")
-                .join(dir.strip_prefix("/").unwrap())
-                .join(DB_NAME)
-        } else {
-            dir.join(DB_NAME)
-        };
-        #[cfg(not(target_os = "macos"))]
-        let path = dir.join(DB_NAME);
+        let path = database_path(dir);
         let mut options = OpenOptions::new();
         options.create_new(true).write(true);
         #[cfg(unix)]
@@ -174,11 +165,12 @@ impl Store {
         // saved as ordinary text and has since marked as secret.
         db.pragma_update(None, "secure_delete", true)
             .map_err(db_error)?;
+        let version = schema_version(&db)?;
+        if matches!(version, 1 | 2) {
+            history::backup(&db, dir, version)?;
+        }
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(db_error)?;
-        let version: i64 = tx
-            .query_row("PRAGMA user_version", [], |row| row.get(0))
             .map_err(db_error)?;
         match version {
             0 => tx
@@ -186,11 +178,10 @@ impl Store {
                     "CREATE TABLE workspace (
                     id INTEGER PRIMARY KEY CHECK (id = 1),
                     snapshot TEXT NOT NULL CHECK (json_valid(snapshot))
-                ) STRICT;
-                PRAGMA user_version = 1;",
+                ) STRICT;",
                 )
                 .map_err(db_error)?,
-            1 | 2 => (),
+            1..=3 => (),
             other => return Err(format!("Unsupported workspace database version {other}.")),
         }
         if version < 2 {
@@ -198,15 +189,12 @@ impl Store {
                 "CREATE TABLE checkpoints (
                 tab TEXT PRIMARY KEY, draft TEXT NOT NULL CHECK(json_valid(draft)),
                 omitted INTEGER NOT NULL CHECK(omitted IN (0,1))
-            ) STRICT;
-            CREATE TABLE revisions (
-                request_id TEXT NOT NULL, revision INTEGER NOT NULL,
-                saved_at INTEGER NOT NULL, draft TEXT NOT NULL CHECK(json_valid(draft)),
-                PRIMARY KEY(request_id, revision)
-            ) STRICT;
-            PRAGMA user_version = 2;",
+            ) STRICT;",
             )
             .map_err(db_error)?;
+        }
+        if version < 3 {
+            history::upgrade(&tx, version)?;
         }
         tx.commit().map_err(db_error)?;
         Ok(Self {
@@ -222,20 +210,16 @@ impl Store {
     }
 
     pub fn load(&self) -> Result<Workspace, String> {
-        let snapshot: Option<String> = self
-            .db
-            .query_row("SELECT snapshot FROM workspace WHERE id = 1", [], |row| {
-                row.get(0)
-            })
-            .optional()
-            .map_err(db_error)?;
-        let Some(json) = snapshot else {
-            return Ok(Workspace::default());
-        };
-        let mut workspace = serde_json::from_str(&json)
-            .map_err(|_| "Cannot read the saved workspace. The original data has been retained.")?;
-        strip_secrets(&mut workspace);
-        Ok(workspace)
+        Ok(read_snapshot(&self.db)?.unwrap_or_else(|| {
+            let mut workspace = Workspace::default();
+            history::ensure_folder_ids(&mut workspace, None);
+            workspace
+        }))
+    }
+
+    /// Local link metadata and outbox. Only commit_sync writes this row.
+    pub fn sync_state(&self) -> Result<Option<String>, String> {
+        read_sync_state(&self.db)
     }
 
     pub fn checkpoint(&mut self, tab: &str, draft: &model::Request) -> Result<(), String> {
@@ -281,7 +265,10 @@ impl Store {
     }
 
     pub fn revisions(&self, id: &str) -> Result<Vec<Revision>, String> {
-        let mut stmt = self.db.prepare("SELECT saved_at,draft FROM revisions WHERE request_id=?1 ORDER BY revision DESC LIMIT 20").map_err(db_error)?;
+        let mut stmt = self
+            .db
+            .prepare("SELECT saved_at,draft FROM revisions WHERE request_id=?1 ORDER BY seq DESC")
+            .map_err(db_error)?;
         let mut rows = stmt.query([id]).map_err(db_error)?;
         let mut out = Vec::new();
         while let Some(row) = rows.next().map_err(db_error)? {
@@ -303,6 +290,28 @@ impl Store {
         workspace: &Workspace,
         clear: &[String],
         saves: &[String],
+    ) -> Result<(), String> {
+        self.commit_snapshot(workspace, clear, saves, None)
+    }
+
+    /// The caller supplies a validated, credential-free JSON link state. Store
+    /// it verbatim in the same transaction as the snapshot and change log.
+    pub fn commit_sync(
+        &mut self,
+        workspace: &Workspace,
+        clear: &[String],
+        saves: &[String],
+        state: &str,
+    ) -> Result<(), String> {
+        self.commit_snapshot(workspace, clear, saves, Some(state))
+    }
+
+    fn commit_snapshot(
+        &mut self,
+        workspace: &Workspace,
+        clear: &[String],
+        saves: &[String],
+        state: Option<&str>,
     ) -> Result<(), String> {
         // Validate before constructing a snapshot. Never emit request contents
         // into an error or pass any marked secret to the SQLite connection.
@@ -332,36 +341,28 @@ impl Store {
         snapshot
             .history
             .truncate(if snapshot.remember { HISTORY_LIMIT } else { 0 });
-        let json =
-            serde_json::to_string(&snapshot).map_err(|_| "Cannot serialize the workspace.")?;
         let tx = self.db.transaction().map_err(db_error)?;
-        tx.execute(
-            "INSERT INTO workspace (id, snapshot) VALUES (1, ?1)
-             ON CONFLICT(id) DO UPDATE SET snapshot = excluded.snapshot",
-            [json],
-        )
-        .map_err(db_error)?;
-        for r in snapshot.requests.iter().filter(|r| saves.contains(&r.id)) {
-            let last: Option<String> = tx.query_row("SELECT draft FROM revisions WHERE request_id=?1 ORDER BY revision DESC LIMIT 1", [&r.id], |row|row.get(0)).optional().map_err(db_error)?;
-            if let Some(last) = last {
-                let mut previous: model::Request =
-                    serde_json::from_str(&last).map_err(|_| "Cannot read request history.")?;
-                previous.revision = r.revision;
-                previous.name.clone_from(&r.name);
-                previous.folder.clone_from(&r.folder);
-                if previous == *r {
-                    continue;
-                }
+        let old = read_snapshot(&tx)?;
+        history::ensure_folder_ids(&mut snapshot, old.as_ref());
+        history::record(&tx, old.as_ref(), &snapshot, saves)?;
+        write_snapshot(&tx, &snapshot)?;
+        if let Some(state) = state {
+            // Never transfer an existing queue or private cache to another
+            // account, even after a disconnect. Other fields remain opaque.
+            let changed = tx.execute(
+                "INSERT INTO sync_state(id,state) VALUES(1,?1)
+                 ON CONFLICT(id) DO UPDATE SET state=excluded.state
+                 WHERE sync_state.state IS NULL OR
+                    json_extract(sync_state.state,'$.origin','$.instance_id','$.member_id','$.workspace_id') =
+                    json_extract(excluded.state,'$.origin','$.instance_id','$.member_id','$.workspace_id')",
+                [state],
+            )
+            .map_err(db_error)?;
+            if changed != 1 {
+                return Err(
+                    "The workspace link has changed. Reconnect to the original account.".into(),
+                );
             }
-            let json = serde_json::to_string(r).map_err(|_| "Cannot serialize request history.")?;
-            tx.execute("INSERT INTO revisions(request_id,revision,saved_at,draft) VALUES (?1,?2,unixepoch(),?3)",
-                rusqlite::params![r.id,i64::try_from(r.revision).map_err(|_|"Invalid revision number.")?,json]).map_err(db_error)?;
-            tx.execute("DELETE FROM revisions WHERE request_id=?1 AND revision NOT IN
-                (SELECT revision FROM revisions WHERE request_id=?1 ORDER BY revision DESC LIMIT 20)",[&r.id]).map_err(db_error)?;
-        }
-        for id in &snapshot.pending_purge {
-            tx.execute("DELETE FROM revisions WHERE request_id=?1", [id])
-                .map_err(db_error)?;
         }
         for tab in clear {
             tx.execute("DELETE FROM checkpoints WHERE tab=?1", [tab])
@@ -371,6 +372,59 @@ impl Store {
         self.retired.extend(clear.iter().cloned());
         Ok(())
     }
+}
+
+fn database_path(dir: &Path) -> PathBuf {
+    // macOS aliases /var and /tmp under /private. Expand only these system
+    // paths so SQLite NOFOLLOW still rejects links inside the workspace.
+    #[cfg(target_os = "macos")]
+    if dir.starts_with("/var") || dir.starts_with("/tmp") {
+        return Path::new("/private")
+            .join(dir.strip_prefix("/").unwrap())
+            .join(DB_NAME);
+    }
+    dir.join(DB_NAME)
+}
+
+fn schema_version(db: &Connection) -> Result<i64, String> {
+    db.query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(db_error)
+}
+
+fn read_sync_state(db: &Connection) -> Result<Option<String>, String> {
+    db.query_row("SELECT state FROM sync_state WHERE id=1", [], |row| {
+        row.get(0)
+    })
+    .map_err(db_error)
+}
+
+fn read_snapshot(db: &Connection) -> Result<Option<Workspace>, String> {
+    let snapshot: Option<String> = db
+        .query_row("SELECT snapshot FROM workspace WHERE id=1", [], |row| {
+            row.get(0)
+        })
+        .optional()
+        .map_err(db_error)?;
+    snapshot
+        .map(|json| {
+            let mut workspace = serde_json::from_str(&json).map_err(
+                |_| "Cannot read the saved workspace. The original data has been retained.",
+            )?;
+            strip_secrets(&mut workspace);
+            Ok(workspace)
+        })
+        .transpose()
+}
+
+fn write_snapshot(db: &Connection, snapshot: &Workspace) -> Result<(), String> {
+    let json = serde_json::to_string(snapshot).map_err(|_| "Cannot serialize the workspace.")?;
+    db.execute(
+        "INSERT INTO workspace (id, snapshot) VALUES (1, ?1)
+         ON CONFLICT(id) DO UPDATE SET snapshot = excluded.snapshot",
+        [json],
+    )
+    .map_err(db_error)?;
+    Ok(())
 }
 
 fn strip_secrets(workspace: &mut Workspace) {

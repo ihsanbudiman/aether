@@ -68,6 +68,9 @@ impl State {
     }
 
     pub(crate) fn restore_trash(&mut self, id: &str) {
+        if !self.can_change_team() {
+            return;
+        }
         let Some(i) = self.ws.trash.iter().position(|entry| entry.id == id) else {
             return self.notify("That item is no longer in Trash.");
         };
@@ -124,7 +127,7 @@ impl State {
         self.ws.requests.extend(entry.requests);
         self.dismiss();
         self.persist();
-        self.notify("Restored. Review inherited settings before sending.");
+        self.notify("Restored from Trash.");
     }
 
     fn purge(&mut self) {
@@ -140,7 +143,7 @@ impl State {
             return;
         };
         let entry = self.ws.trash.remove(i);
-        // Commit the cleanup queue with deletion of version rows. Example files
+        // Commit cleanup while retaining the workspace change history. Example files
         // are removed only after commit; a crash leaves the queue for next open.
         self.ws
             .pending_purge
@@ -168,7 +171,7 @@ impl State {
         if self.dialog == Dialog::Purge {
             return frame("Permanently delete?",480.,col().gap(8.).children([
                 bold(&self.detail,13.,INK).truncate_middle(),
-                hint("This removes the item, its versions, linked examples and send history. This cannot be undone."),
+                hint("This removes the item, linked examples and send history. Workspace change history stays available."),
             ]),Some(line(8.).children([secondary("Cancel",|s|s.show(Dialog::Trash)).autofocus(), spacer(),primary("Delete permanently",|s,_|s.purge())])));
         }
         let mut rows = col().gap(6.).max_h(312.).scroll(Default::default());
@@ -183,7 +186,14 @@ impl State {
                         .help(&name)
                         .grow(1.)
                         .min_w(0.),
-                    secondary("Restore", move |s| s.restore_trash(&restore_id)),
+                    secondary(
+                        if self.is_linked() {
+                            "Restore to team"
+                        } else {
+                            "Restore"
+                        },
+                        move |s| s.restore_trash(&restore_id),
+                    ),
                     secondary("Delete permanently…", move |s| {
                         s.show(Dialog::Purge);
                         s.target.clone_from(&purge_id);

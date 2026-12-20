@@ -1073,6 +1073,7 @@ pub fn confirm(s: &mut App) {
                     s.responses.offset = 0;
                     s.responses.page = Page::Detail;
                     s.fields.clear();
+                    s.record_example("Edited");
                     s.notify("Example body updated.");
                 }
                 Err(_) => s.notify("Could not update this example. Use text up to 1 MiB."),
@@ -1102,6 +1103,7 @@ pub fn confirm(s: &mut App) {
                     s.responses.capture.file = Some(new_path.clone());
                     s.responses.page = Page::Detail;
                     forget_path(s, &path);
+                    s.record_example("Edited");
                     refresh_after_save(s, &new_path, "Example renamed.");
                 }
                 Err(_) => s.notify("Could not rename this example."),
@@ -1133,6 +1135,7 @@ pub fn confirm(s: &mut App) {
             }
             let path = path.clone();
             s.responses.capture.file = None;
+            s.record_example("Deleted");
             forget_path(s, &path);
             back_to_library(s);
             return;
@@ -1140,6 +1143,9 @@ pub fn confirm(s: &mut App) {
     };
     match result {
         Ok(msg) => {
+            if matches!(s.responses.page, Page::Example) {
+                s.record_example("Created");
+            }
             s.dismiss();
             if let Some(id) = linked.filter(|id| !id.is_empty()) {
                 // Reveal the new example under its request, like a fresh save.

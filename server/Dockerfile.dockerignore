@@ -1,0 +1,18 @@
+# Allow only the build inputs. Keep desktop data and deployment secrets off the builder.
+**
+!rust-toolchain.toml
+!shared/Cargo.toml
+!shared/src/**
+!server/Cargo.toml
+!server/Cargo.lock
+!server/src/**
+!server/migrations/**
+!server/admin/package.json
+!server/admin/package-lock.json
+!server/admin/index.html
+!server/admin/tsconfig.json
+!server/admin/vite.config.ts
+!server/admin/public/**
+!server/admin/src/**
+**/.env*
+**/.npmrc

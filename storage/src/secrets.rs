@@ -7,20 +7,28 @@ use std::process::{Command, Stdio};
 const UNAVAILABLE: &str = "System keyring unavailable. Check Secret Service and secret-tool.";
 
 pub fn get_secret(id: &str) -> Result<String, String> {
+    find_secret(id)?.ok_or_else(|| "Secret missing or keyring unavailable.".into())
+}
+
+/// `Ok(None)` only when secret-tool reports no matching item without an error.
+pub fn find_secret(id: &str) -> Result<Option<String>, String> {
     // secret-tool only adds a newline on a TTY. Preserve all bytes from the pipe.
-    String::from_utf8(run(id, Operation::Lookup)?)
-        .map_err(|_| "Keyring value is not valid UTF-8.".to_owned())
+    run(id, Operation::Lookup)?
+        .map(|bytes| {
+            String::from_utf8(bytes).map_err(|_| "Keyring value is not valid UTF-8.".to_owned())
+        })
+        .transpose()
 }
 
 pub fn set_secret(id: &str, value: &str) -> Result<(), String> {
     if value.contains('\0') {
         return Err("Keyring values cannot contain a NUL character.".into());
     }
-    run(id, Operation::Store(value)).map(|_| ())
+    run(id, Operation::Store(value)).map(drop)
 }
 
 pub fn delete_secret(id: &str) -> Result<(), String> {
-    run(id, Operation::Clear).map(|_| ())
+    run(id, Operation::Clear).map(drop)
 }
 
 enum Operation<'a> {
@@ -40,7 +48,10 @@ fn command(id: &str, op: &Operation<'_>) -> Result<Command, String> {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     match op {
-        Operation::Lookup => cmd.arg("lookup").stdout(Stdio::piped()),
+        Operation::Lookup => cmd
+            .arg("lookup")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
         Operation::Store(_) => cmd
             .args(["store", "--label=Aether API Client"])
             .stdin(Stdio::piped()),
@@ -52,7 +63,8 @@ fn command(id: &str, op: &Operation<'_>) -> Result<Command, String> {
     Ok(cmd)
 }
 
-fn run(id: &str, op: Operation<'_>) -> Result<Vec<u8>, String> {
+/// `Ok(None)` when no matching item exists.
+fn run(id: &str, op: Operation<'_>) -> Result<Option<Vec<u8>>, String> {
     let mut child = command(id, &op)?.spawn().map_err(|_| UNAVAILABLE)?;
     if let Operation::Store(value) = op {
         let mut pipe = child.stdin.take().expect("piped keyring input");
@@ -63,12 +75,15 @@ fn run(id: &str, op: Operation<'_>) -> Result<Vec<u8>, String> {
         }
     }
     let result = child.wait_with_output().map_err(|_| UNAVAILABLE)?;
-    // secret-tool clear exits 1 without a diagnostic when no matching item
-    // exists. Real service failures report an error. Never forward it to logs.
-    let missing = matches!(op, Operation::Clear)
+    // secret-tool lookup and clear exit 1 without a diagnostic when no matching
+    // item exists. Real service failures report an error. Never forward it to logs.
+    let missing = matches!(op, Operation::Lookup | Operation::Clear)
         && result.status.code() == Some(1)
         && result.stderr.is_empty();
-    if !result.status.success() && !missing {
+    if missing {
+        return Ok(None);
+    }
+    if !result.status.success() {
         return Err(match op {
             Operation::Lookup => "Secret missing or keyring unavailable.",
             Operation::Store(_) => "Could not save the secret to the system keyring.",
@@ -76,7 +91,7 @@ fn run(id: &str, op: Operation<'_>) -> Result<Vec<u8>, String> {
         }
         .into());
     }
-    Ok(result.stdout)
+    Ok(Some(result.stdout))
 }
 
 #[cfg(test)]

@@ -1,0 +1,151 @@
+name: Server
+on:
+  push:
+    branches: [main]
+    tags: ['server-v*']
+    paths:
+      - 'compose.yaml'
+      - 'scripts/check-shared-server.py'
+      - 'server/**'
+      - 'shared/**'
+      - 'rust-toolchain.toml'
+      - '.github/workflows/server.yml'
+      - '.github/workflows/release.yml'
+  pull_request:
+    paths:
+      - 'compose.yaml'
+      - 'scripts/check-shared-server.py'
+      - 'server/**'
+      - 'shared/**'
+      - 'rust-toolchain.toml'
+      - '.github/workflows/server.yml'
+      - '.github/workflows/release.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  server:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Match the server tag to its own manifest
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("server/Cargo.toml","rb"))["package"]["version"])')
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$GITHUB_REF_NAME" == "server-v$version" ]]
+      - name: Reserve GitHub Latest for signed desktop updates
+        run: |
+          ruby -ryaml <<'RUBY'
+          desktop = YAML.safe_load(File.read('.github/workflows/release.yml'))
+          triggers = desktop['on'] || desktop[true]
+          abort 'Desktop tags must exclude server releases' unless triggers.dig('push', 'tags') == ['v*']
+          server = YAML.safe_load(File.read('.github/workflows/server.yml'))
+          scopes = [server.fetch('permissions')] + server.fetch('jobs').values.map { |job| job['permissions'] }.compact
+          abort 'Server jobs must not write GitHub releases' unless scopes.all? { |p| p.is_a?(Hash) && p['contents'] == 'read' }
+          RUBY
+          python3 scripts/check-release.py
+          python3 scripts/check-shared-server.py --self-test
+      - name: Check Rust without a database or built website
+        run: |
+          cargo fmt --manifest-path server/Cargo.toml --check
+          cargo clippy --locked --manifest-path server/Cargo.toml --all-targets -- -D warnings
+          cargo test --locked --manifest-path server/Cargo.toml
+
+  admin:
+    runs-on: ubuntu-24.04
+    container: node:24-bookworm
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: server/admin
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: npm ci --no-audit --no-fund
+      - run: npm test
+      - run: npm run build
+
+  image:
+    needs: [server, admin]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build from the repository root
+        run: |
+          docker build --file server/Dockerfile --tag aether-server:ci \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" .
+      - name: Check migrations, admin assets and stable identity on a disposable runner
+        shell: bash
+        env:
+          COMPOSE_FILE: server/compose.yaml
+          AETHER_IMAGE: aether-server:ci
+          AETHER_PUBLIC_URL: https://ci.example
+          AETHER_SERVER_NAME: Test
+        run: |
+          POSTGRES_PASSWORD=$(openssl rand -hex 32)
+          export POSTGRES_PASSWORD
+          docker compose up --detach --wait --wait-timeout 90
+          base=http://127.0.0.1:8080
+          identity() {
+            curl -fsS --retry 10 --retry-all-errors --retry-delay 1 --max-time 5 "$base/v1/info" |
+              jq -er 'select(.name == "Test" and (.versions | index(1))) | .instance_id | select(type == "string" and length > 0)'
+          }
+          first=$(identity)
+          bundle=$(curl -fsS "$base/admin" | grep -Eo '/admin/assets/[A-Za-z0-9_.-]+\.js')
+          curl -fsS -o /dev/null "$base$bundle"
+          curl -fsS "$base/admin/api/session" | jq -e '.setup_required == true and .authenticated == false'
+          test "$(curl -sS -o /dev/null -w '%{http_code}' "$base/v1/workspaces")" = 401
+          docker compose restart server
+          test "$(identity)" = "$first"
+          python3 scripts/check-shared-server.py --disposable "$base" "$first"
+          docker compose down -v
+      - name: Check local quick-start on a separate disposable database
+        env:
+          AETHER_IMAGE: aether-server:ci
+        run: |
+          docker compose -f compose.yaml up -d --no-build --wait --wait-timeout 90
+          curl -fsS --retry 10 --retry-all-errors --retry-delay 1 --max-time 5 \
+            http://127.0.0.1:8080/v1/info | jq -e '.name == "Aether"'
+          python3 scripts/check-shared-server.py --disposable-local
+          docker compose -f compose.yaml down -v
+      - name: Save only the image that passed the checks
+        if: github.ref_type == 'tag'
+        run: docker save --output server-image.tar aether-server:ci
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.ref_type == 'tag'
+        with:
+          name: server-image
+          path: server-image.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/server-v')
+    needs: image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: server-image
+      - name: Push the versioned server image only
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}-server:$GITHUB_REF_NAME"
+          docker load --input server-image.tar
+          docker tag aether-server:ci "$image"
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$image"

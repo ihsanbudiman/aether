@@ -60,6 +60,9 @@ pub fn toggle_item(s: &mut State, id: &str) {
     }
 }
 pub fn undo(s: &mut State) {
+    if !s.can_change_team() {
+        return;
+    }
     let Some(op) = s.selection.undo.take() else {
         return s.notify("No organization change to undo.");
     };
@@ -143,6 +146,9 @@ fn relocate(s: &mut State, id: &str, path: &str) {
     }
 }
 fn move_into(s: &mut State, item: &TreeItem, dest: &str) {
+    if !s.can_change_team() {
+        return;
+    }
     s.selection.hover = None;
     if !s.ws.folders.iter().any(|f| f == dest) {
         return;

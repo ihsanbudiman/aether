@@ -1,8 +1,9 @@
 //! One open workspace per app process at a time. Opening a workspace takes
 //! its writer lock; the worker owns that Store until it is closed, which
 //! releases the lock before another workspace replaces it.
+use crate::state::collaboration::Link;
 use model::{Environment, Workspace};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Mutex, mpsc};
 use storage::Store;
@@ -41,6 +42,7 @@ pub enum Event {
     Purged(Vec<String>),
     ExampleDeleted(PathBuf, bool),
     Versions(u64, Result<Vec<storage::Revision>, String>),
+    Changes(u64, Result<Vec<storage::Change>, String>),
     Saved,
     Error(String),
     Secret(String, String),
@@ -49,10 +51,31 @@ pub enum Event {
     AppearanceFailed,
 }
 
+struct Save {
+    snapshot: Box<Workspace>,
+    clear: Vec<String>,
+    explicit: Option<String>,
+    link: Option<Box<Link>>,
+}
+
+impl Save {
+    fn commit(&self, store: &mut Store) -> Result<(), String> {
+        let ids = self.explicit.as_slice();
+        match &self.link {
+            Some(link) => store.commit_sync(&self.snapshot, &self.clear, ids, &link.encode()?),
+            None => store.commit_saves(&self.snapshot, &self.clear, ids),
+        }
+    }
+}
+
 enum Job {
     Appearance(crate::appearance::Appearance, bool),
     DeleteExample(PathBuf),
-    Save(Box<Workspace>, Vec<String>, Option<String>),
+    Save(Save),
+    CommittedLink(mpsc::Sender<Result<Link, String>>),
+    Example(&'static str),
+    Changes(u64, Option<i64>),
+    PrivateDrafts(Vec<(String, model::Request)>),
     Versions(u64, String),
     Checkpoint(String, Box<model::Request>),
     ChangedSecrets(BTreeSet<String>, BTreeMap<String, String>),
@@ -107,8 +130,7 @@ impl Worker {
                 Ok(_) => (),
                 Err(e) => callback(Event::Error(e)),
             }
-            let mut clears = Vec::new();
-            let mut saves = Vec::new();
+            let mut writes: VecDeque<Save> = VecDeque::new();
             let mut unavailable = false;
             for id in ids {
                 match storage::get_secret(&storage::secret_key(&scope, &id)) {
@@ -134,6 +156,9 @@ impl Worker {
                         let deleted = path.parent()
                             == Some(store.directory().join("examples").as_path())
                             && std::fs::remove_file(&path).is_ok();
+                        if deleted && let Err(e) = store.record_example("Deleted") {
+                            callback(Event::Error(e));
+                        }
                         callback(Event::ExampleDeleted(path, deleted));
                     }
                     Job::ChangedSecrets(ids, values) => {
@@ -143,7 +168,7 @@ impl Worker {
                     }
                     Job::RetrySecrets => pending.attempt = !pending.ids.is_empty(),
                     Job::Checkpoint(tab, draft) => {
-                        if !clears.contains(&tab)
+                        if !writes.iter().any(|w| w.clear.contains(&tab))
                             && let Err(e) = store.checkpoint(&tab, &draft)
                         {
                             callback(Event::Error(e));
@@ -152,16 +177,50 @@ impl Worker {
                     Job::Versions(attempt, id) => {
                         callback(Event::Versions(attempt, store.revisions(&id)))
                     }
-                    Job::Save(snapshot, clear, save) => {
-                        clears.extend(clear);
-                        saves.extend(save);
-                        result = store.commit_saves(&snapshot, &clears, &saves);
-                        if let Err(message) = &result {
-                            callback(Event::Error(message.clone()));
+                    Job::Changes(attempt, before) => {
+                        callback(Event::Changes(attempt, store.changes(before, 50)))
+                    }
+                    Job::PrivateDrafts(drafts) => {
+                        if result.is_ok() {
+                            for (key, draft) in drafts {
+                                result = store.checkpoint(&key, &draft);
+                                if let Err(error) = &result {
+                                    callback(Event::Error(error.clone()));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Job::Example(action) => {
+                        if let Err(e) = store.record_example(action) {
+                            callback(Event::Error(e));
+                        }
+                    }
+                    Job::CommittedLink(reply) => {
+                        let committed = result.clone().and_then(|()| {
+                            Link::load(&store)?.ok_or_else(|| "Workspace not linked.".into())
+                        });
+                        let _ = reply.send(committed);
+                    }
+                    Job::Save(save) => {
+                        // Retry each immutable snapshot in FIFO order. Reconstructing earlier
+                        // saves from a later snapshot would silently rewrite local history.
+                        writes.push_back(save);
+                        while let Some(write) = writes.front() {
+                            result = write.commit(&mut store);
+                            if let Err(message) = &result {
+                                callback(Event::Error(message.clone()));
+                                break;
+                            }
+                            if writes.len() == 1 {
+                                break;
+                            }
+                            writes.pop_front();
+                        }
+                        if result.is_err() {
                             continue;
                         }
-                        clears.clear();
-                        saves.clear();
+                        let snapshot = writes.pop_front().unwrap().snapshot;
                         callback(Event::Saved);
                         if !snapshot.pending_purge.is_empty() {
                             if crate::responses::purge_linked(
@@ -238,7 +297,46 @@ impl Worker {
     }
 
     pub fn save(&self, ws: &Workspace, clear: Vec<String>, save: Option<String>) {
-        let _ = self.tx.send(Job::Save(Box::new(ws.clone()), clear, save));
+        self.save_linked(ws, clear, save, None);
+    }
+
+    pub fn save_linked(
+        &self,
+        ws: &Workspace,
+        clear: Vec<String>,
+        save: Option<String>,
+        link: Option<&Link>,
+    ) {
+        let _ = self.tx.send(Job::Save(Save {
+            snapshot: Box::new(ws.clone()),
+            clear,
+            explicit: save,
+            link: link.cloned().map(Box::new),
+        }));
+    }
+
+    pub fn committed_link(&self) -> mpsc::Receiver<Result<Link, String>> {
+        let (reply, rx) = mpsc::channel();
+        let _ = self.tx.send(Job::CommittedLink(reply));
+        rx
+    }
+
+    pub fn example(&self, action: &'static str) {
+        let _ = self.tx.send(Job::Example(action));
+    }
+
+    pub fn changes(&self, attempt: u64, before: Option<i64>) {
+        let _ = self.tx.send(Job::Changes(attempt, before));
+    }
+
+    pub fn private_drafts(&self, drafts: Vec<(String, model::Request)>) {
+        let _ = self.tx.send(Job::PrivateDrafts(drafts));
+    }
+
+    pub fn barrier(&self) -> mpsc::Receiver<Result<(), FlushError>> {
+        let (reply, rx) = mpsc::channel();
+        let _ = self.tx.send(Job::Flush(reply));
+        rx
     }
 
     /// Stage explicitly edited secret IDs, then call save() for the same edit.
@@ -275,9 +373,7 @@ impl Worker {
     /// FIFO barrier. Retry after a failed save by queuing a corrected snapshot.
     pub fn flush(&self) -> Result<(), FlushError> {
         let stopped = || FlushError::Save(STOPPED.into());
-        let (reply, rx) = mpsc::channel();
-        self.tx.send(Job::Flush(reply)).map_err(|_| stopped())?;
-        rx.recv().map_err(|_| stopped())?
+        self.barrier().recv().map_err(|_| stopped())?
     }
 
     pub fn retry_secrets(&self) {

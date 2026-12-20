@@ -46,6 +46,9 @@ pub fn panel(s: &State, overlays: &mut Vec<El>) -> Option<El> {
         Dialog::NewWorkspace | Dialog::RenameWorkspace => workspace(s),
         Dialog::DeleteWorkspace => workspace_deletion(s),
         Dialog::Versions => s.version_panel(),
+        Dialog::ChangeHistory => s.changes_panel(),
+        Dialog::AddWorkspace | Dialog::Connections | Dialog::TeamReview | Dialog::TeamTrust | Dialog::TeamDisconnect(_) => s.team_panel(),
+        Dialog::OutdatedSave(deleted) => outdated_save(s, deleted),
         Dialog::Trash | Dialog::Purge => s.trash_panel(),
         Dialog::Recovery => {
             let row = s.recoveries.last()?;
@@ -332,9 +335,16 @@ fn request(s: &State, overlays: &mut Vec<El>) -> El {
                 checkbox(s, "Omit these fields from the saved copy"),
             ]));
         }
-        content = content.child(hint(
-            "Other values, including the URL and body, are saved as plain text on this device.",
-        ));
+        content = if let Some(link) = s.link() {
+            content.child(hint(&format!(
+                "Share this template with {}. Check the URL, headers and body for private values.",
+                link.label()
+            )))
+        } else {
+            content.child(hint(
+                "Other values, including the URL and body, are saved as plain text on this device.",
+            ))
+        };
     }
     frame(
         if manage {
@@ -344,7 +354,42 @@ fn request(s: &State, overlays: &mut Vec<El>) -> El {
         },
         510.,
         content,
-        Some(footer(if manage { "Move" } else { "Save" })),
+        Some(footer(if manage { "Move" } else { s.team_save_label() })),
+    )
+}
+
+fn outdated_save(s: &State, deleted: bool) -> El {
+    let content = col().gap(9.).children([
+        bold(&s.tab().request.name, 13., INK).truncate_middle(),
+        hint(if deleted {
+            "A teammate deleted this request."
+        } else {
+            "A teammate changed this request since you opened it."
+        }),
+    ]);
+    let actions = if deleted {
+        line(8.).children([
+            secondary("Cancel", State::dismiss),
+            spacer(),
+            primary("Restore mine", |s, tx| s.overwrite_outdated(tx)),
+        ])
+    } else {
+        line(8.).children([
+            secondary("Cancel", State::dismiss),
+            spacer(),
+            secondary("Reload latest", |s| s.reload_outdated()),
+            primary("Overwrite with mine", |s, tx| s.overwrite_outdated(tx)),
+        ])
+    };
+    frame(
+        if deleted {
+            "Save deleted request?"
+        } else {
+            "Save outdated request?"
+        },
+        540.,
+        content,
+        Some(actions),
     )
 }
 
@@ -534,13 +579,24 @@ fn unsaved_secrets(s: &State, leave: crate::state::Leave) -> El {
 
 fn unsaved(s: &State) -> El {
     let quit = s.dialog == Dialog::Quit;
+    let viewer = s.is_viewer();
     if s.grpc_active() {
         let kind = if s.tab().grpc.as_ref().unwrap().is_socket() {
             "WebSocket"
         } else {
             "gRPC"
         };
-        let (title, text, discard) = if quit {
+        let (title, text, discard) = if viewer {
+            (
+                if quit {
+                    "Quit with local changes?"
+                } else {
+                    "Discard local changes?"
+                },
+                "You have Viewer access to this workspace. Closing will discard your local tweaks.",
+                if quit { "Discard and quit" } else { "Discard" },
+            )
+        } else if quit {
             (
                 "Quit with unsaved changes?",
                 "Quitting discards all unsaved changes, including drafts and session messages.",
@@ -558,8 +614,10 @@ fn unsaved(s: &State) -> El {
             spacer(),
             action(button(discard, None), discard, confirm).key("dialog-discard"),
         ]);
-        if s.tab().edited() {
-            actions = actions.child(primary("Save", |s, tx| s.save_before_close(tx)));
+        if !viewer && s.tab().edited() {
+            actions = actions.child(primary(s.team_save_label(), |s, tx| {
+                s.save_before_close(tx)
+            }));
         }
         let content = col().gap(7.).children([
             bold(
@@ -571,12 +629,20 @@ fn unsaved(s: &State) -> El {
         ]);
         return frame(title, 480., content, Some(actions));
     }
-    let title = if quit {
+    let title = if viewer {
+        if quit {
+            "Quit with local changes?"
+        } else {
+            "Discard local changes?"
+        }
+    } else if quit {
         "Quit with unsaved changes?"
     } else {
         "Save changes before closing?"
     };
-    let text = if quit {
+    let text = if viewer {
+        "You have Viewer access to this workspace. Closing will discard your local tweaks."
+    } else if quit {
         "There are unsaved changes in this workspace."
     } else if s.config().is_some() {
         "Closing without saving will discard these settings."
@@ -588,8 +654,14 @@ fn unsaved(s: &State) -> El {
         secondary("Keep editing", |s| s.cancel_closing()).autofocus(),
         spacer(),
         action(button(discard, None), discard, confirm).key("dialog-discard"),
-        primary("Save", |s, tx| s.save_before_close(tx)),
     ]);
+    let actions = if viewer {
+        actions
+    } else {
+        actions.child(primary(s.team_save_label(), |s, tx| {
+            s.save_before_close(tx)
+        }))
+    };
     let content = col().gap(7.).children([
         bold(
             s.config().map_or(&s.tab().request.name, |c| &c.path),
@@ -602,7 +674,7 @@ fn unsaved(s: &State) -> El {
     frame(title, 480., content, Some(actions))
 }
 
-const COMMANDS: [(&str, &str, &str); 39] = [
+const COMMANDS: [(&str, &str, &str); 42] = [
     ("New request", "plus", key_hint!("T")),
     ("Save", "save", key_hint!("S")),
     ("Send or cancel", "arrow", key_hint!("Enter")),
@@ -620,6 +692,9 @@ const COMMANDS: [(&str, &str, &str); 39] = [
     ("New WebSocket request", "socket", ""),
     ("New collection", "collection", ""),
     ("New workspace", "plus", ""),
+    ("Connect server", "plus", ""),
+    ("Connections", "collection", ""),
+    ("Change history", "history", ""),
     ("Settings", "settings", ""),
     ("Recover drafts", "history", ""),
     ("Request versions", "history", ""),
@@ -728,7 +803,7 @@ fn results(s: &State) -> Vec<(String, &'static str, String, Destination)> {
             .filter(|w| w.id != s.workspace_id() && w.name.to_lowercase().contains(&needle))
         {
             rows.push((
-                w.name.clone(),
+                s.team_label(&w.id).unwrap_or_else(|| w.name.clone()),
                 "collection",
                 "Switch workspace".into(),
                 Destination::Workspace(w.id.clone()),

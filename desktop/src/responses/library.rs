@@ -246,7 +246,10 @@ fn finish_scan(s: &mut App, work: Scan, result: io::Result<Listing>) {
         }
     } else if duplicate && s.owns_workspace() {
         match duplicate_example(&s.responses.capture, &entries) {
-            Ok(path) => refresh_after_save(s, &path, "Example duplicated."),
+            Ok(path) => {
+                s.record_example("Created");
+                refresh_after_save(s, &path, "Example duplicated.");
+            }
             Err(_) => s.notify("Could not duplicate this example."),
         }
     }

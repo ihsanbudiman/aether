@@ -127,6 +127,7 @@ pub fn glyph(name: &str) -> &'static Icon {
             "1.65"
         ),
         "history" => outline!("history", "M3 4v6h6M3 10a9 9 0 1 1 1 7M12 7v5l4 2", "1.65"),
+        "refresh" => outline!("refresh", "M21 12a9 9 0 1 1-2.64-6.36M21 4v5h-5", "1.65"),
         "filter" => outline!("filter", "M3 5h18l-7 8v6l-4 1v-7Z", "1.65"),
         "bookmark" => outline!("bookmark", "M6 3h12v18l-6-4-6 4Z", "1.65"),
         "terminal" => outline!("terminal", "M3 4h18v16H3ZM7 9l3 3-3 3m6 0h4", "1.65"),

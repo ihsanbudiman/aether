@@ -12,10 +12,23 @@ fn account(id: &str) -> Result<&str, String> {
     Ok(id)
 }
 
+// Security.framework's errSecItemNotFound.
+const ITEM_NOT_FOUND: i32 = -25300;
+
 pub fn get_secret(id: &str) -> Result<String, String> {
-    let bytes = get_generic_password(SERVICE, account(id)?)
-        .map_err(|_| "Secret missing or Keychain unavailable.")?;
-    String::from_utf8(bytes).map_err(|_| "Keychain value is not valid UTF-8.".into())
+    find_secret(id)?.ok_or_else(|| "Secret missing or Keychain unavailable.".into())
+}
+
+/// `Ok(None)` only when no item exists. A refused or cancelled prompt is an error.
+pub fn find_secret(id: &str) -> Result<Option<String>, String> {
+    let bytes = match get_generic_password(SERVICE, account(id)?) {
+        Ok(bytes) => bytes,
+        Err(error) if error.code() == ITEM_NOT_FOUND => return Ok(None),
+        Err(_) => return Err("Secret missing or Keychain unavailable.".into()),
+    };
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|_| "Keychain value is not valid UTF-8.".into())
 }
 
 pub fn set_secret(id: &str, value: &str) -> Result<(), String> {
@@ -31,9 +44,8 @@ pub fn delete_secret(id: &str) -> Result<(), String> {
 }
 
 fn deletion_result(result: security_framework::base::Result<()>) -> Result<(), String> {
-    // Security.framework's errSecItemNotFound. A blank placeholder need
-    // never have had a Keychain record, even when its ID is retired.
-    const ITEM_NOT_FOUND: i32 = -25300;
+    // A blank placeholder need never have had a Keychain record, even when
+    // its ID is retired.
     match result {
         Ok(()) => Ok(()),
         Err(error) if error.code() == ITEM_NOT_FOUND => Ok(()),

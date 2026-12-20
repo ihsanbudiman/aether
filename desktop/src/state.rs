@@ -4,6 +4,8 @@ use crate::{
 };
 use model::{Auth, Environment, History, Request, Workspace, interchange};
 use rune::{Tx, Waker};
+pub(crate) mod collaboration;
+pub(crate) use collaboration::{SyncBadge, SyncTone};
 #[cfg(test)]
 mod import_tests;
 #[cfg(test)]
@@ -47,6 +49,13 @@ pub enum Dialog {
     ExportEnvironment,
     Environments,
     NewWorkspace,
+    AddWorkspace,
+    Connections,
+    TeamReview,
+    TeamTrust,
+    TeamDisconnect(bool),
+    OutdatedSave(bool),
+    ChangeHistory,
     RenameWorkspace,
     DeleteWorkspace,
     ProtocolConnect(bool),
@@ -90,6 +99,7 @@ pub struct Tab {
     pub id: u64,
     pub request: Request,
     pub dirty: bool,
+    pub outdated: bool,
     pub section: usize,
     pub running: Option<Run>,
     pub response: Option<transport::Response>,
@@ -137,6 +147,10 @@ struct PendingHttp {
     path: Option<std::path::PathBuf>,
     timeout: u64,
     credential: Option<String>,
+}
+enum SavePrompt {
+    BeforeForm { after_save: Dialog },
+    ResumeForm,
 }
 pub struct Run {
     pub started: Instant,
@@ -200,6 +214,7 @@ pub struct State {
     pub workspace: String,
     pub workspaces: Vec<storage::WorkspaceInfo>,
     workspace_job: Option<workspaces::Pending>,
+    team: collaboration::Team,
     pending_removals: std::collections::BTreeSet<String>,
     /// The opened workspace's Store, until setup() hands it to the writer.
     store: Option<storage::Store>,
@@ -273,6 +288,7 @@ pub struct State {
     sequence: u64,
     delete_folder: bool,
     after_save: Dialog,
+    save_prompt: Option<SavePrompt>,
     pending_download: Option<std::path::PathBuf>,
     focus: Option<&'static str>,
     notice_at: Option<f64>,
@@ -287,7 +303,14 @@ impl State {
             ..Self::default()
         };
         let id = registry.last;
-        let opened = persistence::open(&id);
+        if let Err(error) = s.team.load(&s.workspaces) {
+            s.notify(&error);
+        }
+        let opened = persistence::open(&id).and_then(|(store, ws)| {
+            let link = collaboration::Link::load(&store)?;
+            s.team.opened(&id, link);
+            Ok((store, ws))
+        });
         s.adopt(&id, opened);
         s
     }
@@ -452,6 +475,7 @@ impl State {
                     }
                     self.completed(id, num, *result);
                 }
+                Update::Storage(Changes(attempt, result)) => self.received_changes(attempt, result),
                 Update::Storage(Versions(attempt, result)) => {
                     self.received_versions(attempt, result)
                 }
@@ -519,6 +543,7 @@ impl State {
         }
         changed |= crate::responses::poll(self, now, tx);
         changed |= self.poll_updates(now, tx);
+        changed |= self.poll_team(now, tx);
         self.checkpoint_tabs(now, tx);
         if let Some(key) = self.focus.take() {
             tx.focus(key, true);
@@ -557,9 +582,15 @@ impl State {
         }
     }
     pub fn persist(&mut self) {
-        self.persist_save(None);
+        if self.is_linked()
+            && let Err(error) = self.stage_team()
+        {
+            self.storage_error = error;
+            return;
+        }
+        self.write_snapshot(None);
     }
-    fn persist_save(&mut self, save: Option<String>) {
+    fn write_snapshot(&mut self, save: Option<String>) {
         self.ws.tabs = self
             .tabs
             .iter()
@@ -573,7 +604,8 @@ impl State {
                     tab.retire(&mut self.clear_checkpoints);
                 }
             }
-            w.save(&self.ws, std::mem::take(&mut self.clear_checkpoints), save)
+            let clear = std::mem::take(&mut self.clear_checkpoints);
+            w.save_linked(&self.ws, clear, save, self.link())
         }
     }
     pub fn retry_storage(&mut self) {
@@ -589,6 +621,9 @@ impl State {
     }
     pub fn tab_mut(&mut self) -> &mut Tab {
         &mut self.tabs[self.active]
+    }
+    fn push_private_copy(&mut self, request: Request) {
+        self.push(request, true);
     }
     fn push(&mut self, request: Request, dirty: bool) {
         self.sequence += 1;
@@ -669,7 +704,7 @@ impl State {
             self.runner_view = false;
             self.active = index;
             self.fields.clear();
-            self.persist();
+            self.write_snapshot(None);
         }
     }
     pub fn open(&mut self, id: &str) {
@@ -688,7 +723,7 @@ impl State {
             }
             self.push(r, false);
             self.fields.clear();
-            self.persist();
+            self.write_snapshot(None);
         } else {
             self.notify("This request is no longer saved.")
         }
@@ -784,7 +819,7 @@ impl State {
             self.active -= 1
         }
         self.fields.clear();
-        self.persist()
+        self.write_snapshot(None)
     }
     pub fn can_quit(&mut self) -> bool {
         if self.workspace_busy() {
@@ -913,12 +948,17 @@ impl State {
             {
                 return self.open(&draft.id);
             }
-            draft.id = model::id();
+            let blocked = self.team_flags().request_flagged(&self.ws, &draft);
+            let to = model::id();
+            draft.id.clone_from(&to);
             draft.revision = 0;
             if !self.ws.folders.contains(&draft.folder) && draft.auth == Auth::Inherit {
                 draft.auth = Auth::None;
             }
-            self.push(draft, true);
+            self.push_private_copy(draft);
+            if blocked && self.carry_team_flag(&to) {
+                self.write_snapshot(None);
+            }
             self.fields.clear();
             return self.notify("Opened a session snapshot. Review current variables and authorization before sending.");
         }
@@ -996,6 +1036,10 @@ impl State {
             if let Some(history) = run.history {
                 self.record(history, run.draft, "Cancelled", 0, 0);
             }
+            return;
+        }
+        let target = self.tab().request.clone();
+        if !self.allow_team_send(&[&target]) {
             return;
         }
         let tab = self.tab();
@@ -1293,6 +1337,11 @@ fn folder_path(text: &str) -> Option<String> {
     .then(|| parts.join("/"))
 }
 impl State {
+    pub(crate) fn record_example(&self, action: &'static str) {
+        if let Some(worker) = &self.worker {
+            worker.example(action);
+        }
+    }
     pub fn delete_sidebar_example(&mut self, path: std::path::PathBuf) {
         if self
             .worker
@@ -1307,6 +1356,7 @@ impl State {
     }
 
     pub fn dismiss(&mut self) {
+        self.team.dismiss();
         if self.dialog == Dialog::Schema {
             self.tab_mut().schema.cancel();
             self.focus = Some("graphql-query");
@@ -1344,6 +1394,7 @@ impl State {
             );
         }
         self.after_save = Dialog::None;
+        self.save_prompt = None;
         self.pending_download = None;
         self.notice.clear();
     }
@@ -1463,6 +1514,9 @@ impl State {
             "Send and download" => self.download(),
             "New collection" => self.folder(""),
             "New workspace" => self.new_workspace(),
+            "Connect server" | "Add workspace" => self.add_workspace(),
+            "Connections" => self.show_connections(),
+            "Change history" => self.show_changes(),
             "Appearance: System" => self.set_appearance(crate::appearance::Appearance::System, tx),
             "Appearance: Light" => self.set_appearance(crate::appearance::Appearance::Light, tx),
             "Appearance: Dark" => self.set_appearance(crate::appearance::Appearance::Dark, tx),
@@ -1587,6 +1641,12 @@ impl State {
             self.save_config();
             return;
         }
+        if self.is_viewer() {
+            self.notify(
+                "Viewer access is read-only. You can still edit locally and send requests.",
+            );
+            return;
+        }
         let request = self.tab().draft();
         let unsafe_fields = request.unsafe_fields();
         if self.grpc_active() && !unsafe_fields.is_empty() {
@@ -1598,6 +1658,22 @@ impl State {
             self.dismiss();
             return self.notify("Fix GraphQL variables before saving.");
         }
+        if self.tab().outdated {
+            let deleted = !self
+                .ws
+                .requests
+                .iter()
+                .any(|r| r.id == self.tab().request.id);
+            let after_save = pending.as_ref().map_or(Dialog::None, |(action, _)| *action);
+            self.show(Dialog::OutdatedSave(deleted));
+            self.save_prompt = Some(SavePrompt::BeforeForm { after_save });
+            return;
+        }
+        self.open_save_dialog(pending);
+    }
+    fn open_save_dialog(&mut self, pending: Option<(Dialog, &mut Tx)>) {
+        let request = self.tab().draft();
+        let unsafe_fields = request.unsafe_fields();
         self.show(Dialog::Save);
         self.input = display_name(&request);
         self.detail = self.tab().request.folder.clone();
@@ -1637,6 +1713,18 @@ impl State {
         }
     }
     fn save_request(&mut self, tx: Option<&mut Tx>) {
+        if !self.can_change_team() {
+            return;
+        }
+        if self.dialog == Dialog::Save && matches!(self.save_prompt, Some(SavePrompt::ResumeForm)) {
+            let deleted = !self
+                .ws
+                .requests
+                .iter()
+                .any(|r| r.id == self.tab().request.id);
+            self.dialog = Dialog::OutdatedSave(deleted);
+            return;
+        }
         let Some(folder) = folder_path(&self.detail) else {
             return self.notify("Enter a collection or nested folder path.");
         };
@@ -1672,19 +1760,33 @@ impl State {
         r.discard_inactive();
         r.name = name;
         r.folder = folder;
-        r.revision += 1;
-        let mut changed_metadata = false;
-        if let Some(index) = self.ws.requests.iter().position(|x| x.id == r.id) {
-            if manage {
-                changed_metadata =
-                    self.selection
-                        .remember_metadata(&self.ws.requests[index], &r.name, &r.folder);
-            }
-            self.ws.requests[index] = r.clone()
-        } else {
-            self.ws.requests.push(r.clone())
+        if let Err(e) = model::sharing::check_draft(&self.ws, &r) {
+            return self.notify(&e);
         }
-        self.add_folder(&r.folder);
+        r.revision += 1;
+        // Validate and enqueue the exact candidate we install, including new folder IDs.
+        let mut candidate = self.is_linked().then(|| self.ws.clone());
+        let next = candidate.as_mut().unwrap_or(&mut self.ws);
+        let previous = if let Some(saved) = next.requests.iter_mut().find(|old| old.id == r.id) {
+            Some(std::mem::replace(saved, r.clone()))
+        } else {
+            next.requests.push(r.clone());
+            None
+        };
+        if let Some(mut next) = candidate {
+            next.reconcile_trash();
+            let id = self.workspace_id().to_owned();
+            if let Err(error) = self.team.stage(&id, &mut next) {
+                return self.notify(&error);
+            }
+            self.ws = next;
+        } else {
+            self.add_folder(&r.folder);
+        }
+        let changed_metadata = manage
+            && previous
+                .as_ref()
+                .is_some_and(|old| self.selection.remember_metadata(old, &r.name, &r.folder));
         self.reveal(&r.folder);
         for t in self.tabs.iter_mut().filter(|t| t.request.id == r.id) {
             t.request.name.clone_from(&r.name);
@@ -1692,12 +1794,13 @@ impl State {
             t.request.revision = r.revision;
             if !manage {
                 t.dirty = omit;
+                t.outdated = false;
                 t.request.protocol.clone_from(&r.protocol);
             }
         }
         let action = self.after_save;
         self.dismiss();
-        self.persist_save((!manage).then_some(r.id));
+        self.write_snapshot((!manage).then_some(r.id));
         if omit {
             return self.notify("Saved without credentials. The open draft still contains them.");
         }
@@ -1716,7 +1819,7 @@ impl State {
             _ if changed_metadata => {
                 self.notify_undo("Request updated. Inherited settings follow the destination.")
             }
-            _ => self.notify("Request saved."),
+            _ => self.notify("Saved."),
         }
     }
     pub fn folder(&mut self, path: &str) {
@@ -1800,6 +1903,9 @@ impl State {
         self.focus = Some("tree-rename");
     }
     pub fn finish_rename(&mut self) {
+        if !self.can_change_team() {
+            return;
+        }
         let Some(edit) = self.rename.as_ref() else {
             return;
         };
@@ -1870,6 +1976,9 @@ impl State {
             || self.ws.requests.iter().any(|r| inside(&r.folder, path))
     }
     fn store_folder(&mut self) {
+        if !self.can_change_team() {
+            return;
+        }
         let Some(path) = folder_path(&self.input) else {
             return self.notify("Enter a collection or nested folder path.");
         };
@@ -1885,6 +1994,9 @@ impl State {
         }
     }
     pub(crate) fn change_folder(&mut self, old: &str, path: &str) -> bool {
+        if !self.can_change_team() {
+            return false;
+        }
         if path == old {
             return true;
         }
@@ -1986,6 +2098,12 @@ impl State {
         true
     }
     pub fn duplicate(&mut self, item: &TreeItem) {
+        if !self.can_change_team() {
+            return;
+        }
+        if self.team_duplicate_blocked(item) {
+            return self.notify("Review the team changes before duplicating.");
+        }
         let has_edits = self.tabs.iter().any(|t| {
             t.edited()
                 && match item {
@@ -2098,6 +2216,9 @@ impl State {
         self.dialog = Dialog::Delete;
     }
     fn delete(&mut self) {
+        if !self.can_change_team() {
+            return;
+        }
         let remove = |r: &Request| {
             if self.delete_folder {
                 inside(&r.folder, &self.target)
@@ -2111,6 +2232,19 @@ impl State {
             .iter()
             .filter(|r| remove(r))
             .map(|r| r.id.clone())
+            .collect();
+        let flags = self.team_flags();
+        let retained_reviews: HashSet<_> = self
+            .tabs
+            .iter()
+            .filter(|tab| {
+                let forked = ids.contains(&tab.request.id) && tab.needs_confirmation();
+                let moved = self.delete_folder
+                    && inside(&tab.request.folder, &self.target)
+                    && (tab.needs_confirmation() || tab.request.revision == 0);
+                (forked || moved) && flags.request_flagged(&self.ws, &tab.request)
+            })
+            .map(|tab| tab.id)
             .collect();
         self.move_to_trash(&ids);
         let mut retained_drafts = false;
@@ -2161,7 +2295,8 @@ impl State {
                 retained_drafts = true;
                 t.dirty = true;
                 t.request.revision = 0;
-                t.request.id = model::id();
+                let to = model::id();
+                t.request.id.clone_from(&to);
                 return true;
             }
             if let Some(cancel) = t.running.take().and_then(|run| run.cancel) {
@@ -2169,6 +2304,15 @@ impl State {
             }
             false
         });
+        let carried: Vec<_> = self
+            .tabs
+            .iter()
+            .filter(|tab| retained_reviews.contains(&tab.id))
+            .map(|tab| tab.request.id.clone())
+            .collect();
+        for id in carried {
+            self.carry_team_flag(&id);
+        }
         if self.tabs.is_empty() {
             self.new_tab()
         } else {
@@ -2261,10 +2405,14 @@ impl State {
         }
     }
     fn finish_import(&mut self) {
-        let Some(preview) = self.preview.as_ref() else {
+        if self.preview.is_none() {
             return;
-        };
-        if preview.environment.is_some() {
+        }
+        if self
+            .preview
+            .as_ref()
+            .is_some_and(|preview| preview.environment.is_some())
+        {
             if self.worker.is_none() {
                 return self.retry_storage();
             }
@@ -2274,18 +2422,52 @@ impl State {
             self.persist();
             return self.notify("Environment imported. Select it in the environment menu.");
         }
-        if preview.requests.is_empty() && preview.folders.is_empty() {
+        if self
+            .preview
+            .as_ref()
+            .is_some_and(|preview| preview.requests.is_empty() && preview.folders.is_empty())
+        {
             return;
         }
-        let collection = !preview.folders.is_empty();
+        let collection = self
+            .preview
+            .as_ref()
+            .is_some_and(|preview| !preview.folders.is_empty());
+        if collection && self.is_linked() {
+            if !self.can_change_team() {
+                return;
+            }
+            let mut candidate = self.ws.clone();
+            if let Some(preview) = self.preview.as_ref() {
+                candidate.folder_ids.extend(preview.folder_ids.clone());
+                candidate.folder_auth.extend(preview.folder_auth.clone());
+                candidate
+                    .folder_details
+                    .extend(preview.folder_details.clone());
+                candidate.folders.extend(preview.folders.clone());
+                candidate
+                    .requests
+                    .extend(preview.requests.iter().cloned().map(|mut r| {
+                        r.revision = 1;
+                        r
+                    }));
+            }
+            if let Some(mut link) = self.link().cloned()
+                && let Err(e) = link.stage(&mut candidate)
+            {
+                return self.notify(&e);
+            }
+        }
         if collection && self.worker.is_none() {
             return self.retry_storage();
         }
-        if preview
-            .requests
-            .iter()
-            .any(|r| !r.unsafe_fields().is_empty() || r.folder.split('/').count() > 32)
-        {
+        if self.preview.as_ref().is_some_and(|preview| {
+            preview.requests.iter().any(|r| {
+                !r.unsafe_fields().is_empty()
+                    || r.folder.split('/').count() > 32
+                    || model::sharing::check_draft(&self.ws, r).is_err()
+            })
+        }) {
             return self.notify("Import blocked. Check credential fields and folder depth.");
         }
         let preview = self.preview.take().unwrap();
@@ -2307,7 +2489,11 @@ impl State {
                     r
                 }));
             if let Some(first) = first {
-                // Opening a saved request also persists the workspace.
+                // Opening a tab only records the local selection. Stage the import first.
+                if let Err(error) = self.stage_team() {
+                    self.storage_error = error;
+                    return;
+                }
                 self.open(&first);
             } else if let Some(path) = folder {
                 self.open_config(&path);
@@ -2317,7 +2503,11 @@ impl State {
             let failed = if preview.examples.is_empty() {
                 0
             } else {
+                let total = preview.examples.values().map(Vec::len).sum::<usize>();
                 let failed = crate::responses::import_examples(&self.ws, preview.examples);
+                for _ in failed..total {
+                    self.record_example("Created");
+                }
                 crate::responses::reindex(self);
                 failed
             };
@@ -2339,6 +2529,7 @@ impl State {
         match self.dialog {
             Dialog::Save | Dialog::Manage => self.save_request(Some(tx)),
             Dialog::Folder => self.store_folder(),
+            Dialog::AddWorkspace => self.confirm_add(),
             Dialog::Responses => crate::responses::confirm(self),
             Dialog::OAuth => crate::oauth::confirm(self),
             Dialog::Bulk => crate::bulk::apply(self),

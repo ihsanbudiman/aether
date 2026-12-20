@@ -60,6 +60,44 @@ impl Config {
     }
 }
 impl State {
+    pub(crate) fn sync_configs(&mut self, next: &Workspace) -> Result<(), String> {
+        if self.configs.is_empty() {
+            return Ok(());
+        }
+        let changed = |path: &str| {
+            self.ws.folder_ids.get(path) != next.folder_ids.get(path)
+                || self.ws.folder_auth.get(path) != next.folder_auth.get(path)
+                || self.ws.folder_details.get(path) != next.folder_details.get(path)
+        };
+        if self
+            .configs
+            .iter()
+            .any(|c| changed(&c.path) && c.dirty(&self.ws))
+        {
+            return Err("Save or close the edited folder settings to apply team updates.".into());
+        }
+        let active = self.active_config.take();
+        for (index, mut config) in std::mem::take(&mut self.configs).into_iter().enumerate() {
+            if changed(&config.path) {
+                let id = self.ws.folder_ids.get(&config.path);
+                let Some((path, _)) = next.folder_ids.iter().find(|(_, new)| Some(*new) == id)
+                else {
+                    continue;
+                };
+                let section = config.section;
+                config = Config::new(next, path);
+                if section != Section::Variables || !path.contains('/') {
+                    config.section = section;
+                }
+            }
+            if active == Some(index) {
+                self.active_config = Some(self.configs.len());
+            }
+            self.configs.push(config);
+        }
+        Ok(())
+    }
+
     pub fn config(&self) -> Option<&Config> {
         self.active_config.and_then(|i| self.configs.get(i))
     }
@@ -104,6 +142,9 @@ impl State {
         self.fields.clear();
     }
     pub fn save_config(&mut self) -> bool {
+        if !self.can_change_team() {
+            return false;
+        }
         let Some(c) = self.config() else { return false };
         let name = c.name.trim();
         if name.is_empty()
@@ -251,13 +292,25 @@ pub fn page(s: &State, c: &Config, overlays: &mut Vec<El>) -> El {
             "Export collection",
             move |s| s.export_collection(&export_path),
         ))
-        .child(action(
-            button("Save", Some("save")).help(key_hint!("Save changes  ", "S")),
-            "Save changes",
-            |s| {
-                s.save_config();
-            },
-        ));
+        .child(if s.is_viewer() {
+            line(4.)
+                .h(26.)
+                .px(8.)
+                .radius(5.)
+                .fill(rgb(WELL))
+                .border(1., rgb(EDGE))
+                .key("viewer-readonly")
+                .child(caption("Read-only", 12., 500., MUT))
+                .help("Viewer access — folder settings are read-only.")
+        } else {
+            action(
+                button("Save", Some("save")).help(key_hint!("Save changes  ", "S")),
+                "Save changes",
+                |s| {
+                    s.save_config();
+                },
+            )
+        });
     let mut tabs = line(20.).h(33.).border_sides([0., 0., 1., 0.], rgb(EDGE));
     for (section, title) in [
         (Section::Overview, "Overview"),

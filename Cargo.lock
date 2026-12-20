@@ -923,7 +923,7 @@ checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
 
 [[package]]
 name = "desktop"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -940,7 +940,9 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "shared",
  "storage",
+ "sync-client",
  "tempfile",
  "transport",
  "url",
@@ -2291,6 +2293,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "shared",
  "shell-words",
  "url",
  "uuid",
@@ -4316,6 +4319,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "shared"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "shell-words"
 version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4548,6 +4561,18 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
+]
+
+[[package]]
+name = "sync-client"
+version = "0.1.0"
+dependencies = [
+ "reqwest",
+ "serde",
+ "serde_json",
+ "shared",
+ "url",
+ "uuid",
 ]
 
 [[package]]

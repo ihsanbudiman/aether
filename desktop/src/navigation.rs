@@ -4,7 +4,8 @@
 
 use std::collections::BTreeSet;
 
-use crate::state::{TreeItem, TreeMenu, display_name as name_of};
+use crate::state::collaboration::TeamFlags;
+use crate::state::{SyncBadge, SyncTone, TreeItem, TreeMenu, display_name as name_of};
 use rune::{TextStyle, Tx};
 use rune_kit::{Menu, MenuItem, Placement, ScrollBar, ScrollBarStyle};
 
@@ -93,6 +94,27 @@ fn environment(s: &State) -> (String, Tone) {
     }
 }
 
+fn sync_chip(badge: &SyncBadge, available: f32) -> El {
+    let color = match badge.tone {
+        SyncTone::Ok => GREEN,
+        SyncTone::Busy => GOLD,
+        SyncTone::Warn => WARNING,
+    };
+    pressable(
+        line(5.)
+            .h(24.)
+            .px(6.)
+            .radius(5.)
+            .hover_fill(rgb(HOVER))
+            .key("sync-status")
+            .child(dot(color))
+            .children((available >= 880.).then(|| caption(&badge.label, 12., 500., SOFT))),
+        format!("Sync status: {}", badge.detail),
+    )
+    .help(&badge.detail)
+    .on_press(|state: &mut State| state.show_connections())
+}
+
 pub fn toolbar(s: &State, overlays: &mut Vec<El>, cx: &rune::Cx<State>, system_dark: bool) -> El {
     let inset = cx.titlebar_inset();
     let available = cx.window_size().0 - inset;
@@ -166,14 +188,36 @@ pub fn toolbar(s: &State, overlays: &mut Vec<El>, cx: &rune::Cx<State>, system_d
     let bar = line(if wide { 9. } else { 6. });
     #[cfg(target_os = "macos")]
     let bar = bar.window_drag();
-    bar.h(TOOLBAR_HEIGHT)
+    let mut bar = bar
+        .h(TOOLBAR_HEIGHT)
         .pl(inset + 10.)
         .pr(10.)
         .child(icon("logo", 21., PRIMARY).key("toolbar-logo"))
         .child(divider())
         .child(toggle)
-        .child(workspace_menu(s, overlays, wide, system_dark))
-        .child(spacer())
+        .child(workspace_menu(s, overlays, wide, system_dark));
+    if let Some(badge) = s.sync_badge() {
+        bar = bar.child(sync_chip(&badge, available));
+        if badge.viewer && available >= 880. {
+            bar = bar.child(
+                line(4.)
+                    .h(22.)
+                    .px(7.)
+                    .radius(5.)
+                    .fill(rgb(WELL))
+                    .border(1., rgb(EDGE))
+                    .child(caption("Viewer", 11., 500., MUT))
+                    .help("Read-only access — edit locally and send requests freely"),
+            );
+        }
+        bar = bar.child(
+            icon_button("refresh", 14., MUT, "Sync workspace", "sync-now", |s| {
+                s.sync_active_now()
+            })
+            .help("Sync workspace now"),
+        );
+    }
+    bar.child(spacer())
         .child(transfer(
             "Import",
             "import",
@@ -297,7 +341,13 @@ pub fn rail(s: &State) -> El {
         ])
 }
 
-fn request_tab(index: usize, tab: &crate::state::Tab, current: bool) -> El {
+fn request_tab(
+    s: &State,
+    index: usize,
+    tab: &crate::state::Tab,
+    current: bool,
+    reviewed: bool,
+) -> El {
     let (name, method, running) = if let Some(grpc) = &tab.grpc {
         let kind = if grpc.is_socket() { "WS" } else { "gRPC" };
         (
@@ -329,6 +379,18 @@ fn request_tab(index: usize, tab: &crate::state::Tab, current: bool) -> El {
     }
     let title = caption(&name, 12., 500., if current { INK } else { MUT });
     children.push(title.max_w(180.).truncate_middle().help(&name));
+    if reviewed {
+        children.push(label("Review", 11., WARNING));
+    }
+    if tab.outdated {
+        children.push(label("Updated", 11., WARNING));
+    }
+    if !reviewed
+        && !tab.outdated
+        && let Some(status) = s.link().and_then(|l| l.queue.status(&tab.request.id))
+    {
+        children.push(label(status, 11., WARNING));
+    }
     if tab.edited() {
         children.push(dot(GOLD).help("Unsaved changes"));
     }
@@ -372,15 +434,18 @@ fn request_tab(index: usize, tab: &crate::state::Tab, current: bool) -> El {
 }
 
 pub fn tabs(s: &State, overlays: &mut Vec<El>) -> El {
+    let flags = s.team_flags();
     let mut strip: Vec<El> = s
         .tabs
         .iter()
         .enumerate()
         .map(|(index, tab)| {
             request_tab(
+                s,
                 index,
                 tab,
                 s.config().is_none() && !s.runner_view && index == s.active,
+                flags.request_flagged(&s.ws, &tab.request),
             )
         })
         .collect();
@@ -668,7 +733,9 @@ fn new_menu(s: &State, overlays: &mut Vec<El>) -> El {
 /// deletes workspaces.
 fn workspace_menu(s: &State, overlays: &mut Vec<El>, wide: bool, system_dark: bool) -> El {
     use crate::appearance::Appearance;
-    let name = s.workspace_name().to_owned();
+    let name = s
+        .team_label(s.workspace_id())
+        .unwrap_or_else(|| s.workspace_name().to_owned());
     let open = s.fields.menu == Some("workspaces");
     let selector = pressable(
         line(6.)
@@ -703,41 +770,70 @@ fn workspace_menu(s: &State, overlays: &mut Vec<El>, wide: bool, system_dark: bo
             tx.instant();
             s.fields.menu = None;
         });
-    for w in &s.workspaces {
-        let current = w.id == s.workspace_id();
-        let title = if current {
-            format!("✓  {}", w.name)
-        } else {
-            w.name.clone()
-        };
-        let id = w.id.clone();
+    let mut group = String::new();
+    for (origin, mut title, id) in s.workspace_rows() {
+        if group != origin {
+            let label = origin
+                .strip_prefix("https://")
+                .or_else(|| origin.strip_prefix("http://"))
+                .unwrap_or(&origin);
+            menu = menu.separator().group_label(label);
+            group = origin;
+        }
+        if id == s.workspace_id() {
+            title.insert_str(0, "✓  ");
+        }
         menu = menu.item(MenuItem::new(title).on_select_tx(move |s: &mut State, tx| {
             tx.instant();
-            s.switch_workspace(&id);
+            if id == s.workspace_id() && s.link().is_some_and(|l| l.queue.conflict_count() > 0) {
+                s.show_connections();
+            } else {
+                s.switch_workspace(&id);
+            }
         }));
     }
-    menu = menu
-        .separator()
-        .item(
+    menu =
+        menu.separator().item(
             MenuItem::new("New workspace…").on_select_tx(|s: &mut State, tx| {
                 tx.instant();
                 s.new_workspace();
             }),
-        )
-        .item(
+        );
+    if !s.is_linked() {
+        menu = menu.item(
             MenuItem::new("Rename workspace…").on_select_tx(|s: &mut State, tx| {
                 tx.instant();
                 s.rename_workspace();
             }),
         );
-    if s.workspace_id() != storage::DEFAULT_WORKSPACE {
-        menu = menu.item(
-            MenuItem::new("Delete workspace…").on_select_tx(|s: &mut State, tx| {
+        if s.workspace_id() != storage::DEFAULT_WORKSPACE {
+            menu = menu.item(MenuItem::new("Delete workspace…").on_select_tx(
+                |s: &mut State, tx| {
+                    tx.instant();
+                    s.delete_workspace();
+                },
+            ));
+        }
+    }
+    menu = menu
+        .item(
+            MenuItem::new("Connect server…").on_select_tx(|s: &mut State, tx| {
                 tx.instant();
-                s.delete_workspace();
+                s.add_workspace();
+            }),
+        )
+        .item(
+            MenuItem::new("Connections…").on_select_tx(|s: &mut State, tx| {
+                tx.instant();
+                s.show_connections();
+            }),
+        )
+        .item(
+            MenuItem::new("Change history…").on_select_tx(|s: &mut State, tx| {
+                tx.instant();
+                s.show_changes();
             }),
         );
-    }
     menu = menu.separator().group_label("Appearance");
     for (choice, title) in Appearance::CHOICES {
         let title = match choice {
@@ -1096,7 +1192,13 @@ fn tree_height(s: &State) -> f32 {
     if s.ws.preferences.roomy { 30. } else { 24. }
 }
 
-fn saved_row(s: &State, request: &model::Request, depth: usize, active_id: &str) -> El {
+fn saved_row(
+    s: &State,
+    request: &model::Request,
+    depth: usize,
+    active_id: &str,
+    reviewed: bool,
+) -> El {
     let name = name_of(request);
     let chosen = !active_id.is_empty() && active_id == request.id;
     let id = request.id.clone();
@@ -1141,6 +1243,12 @@ fn saved_row(s: &State, request: &model::Request, depth: usize, active_id: &str)
     };
     item = item
         .child(title.grow(1.).min_w(0.).truncate().help(&name))
+        .children(reviewed.then(|| label("Review", 11., WARNING)))
+        .children(
+            s.link()
+                .and_then(|l| l.queue.status(&id))
+                .map(|status| label(status, 11., WARNING)),
+        )
         .child(dots(s, target.clone(), &name, chosen))
         .hover_group();
     if chosen {
@@ -1193,7 +1301,7 @@ fn example_row(s: &State, entry: &crate::responses::Entry, depth: usize) -> El {
         })
 }
 
-fn folder_row(s: &State, path: &str, depth: usize, open: bool) -> El {
+fn folder_row(s: &State, path: &str, depth: usize, open: bool, reviewed: bool) -> El {
     let name = last_segment(path);
     let root = depth == 0;
     let glyph = if root {
@@ -1244,6 +1352,7 @@ fn folder_row(s: &State, path: &str, depth: usize, open: bool) -> El {
                 .truncate()
                 .help(format!("{path}  ·  Click to open settings")),
         )
+        .children(reviewed.then(|| label("Review", 11., WARNING)))
         .child(dots(
             s,
             target.clone(),
@@ -1304,10 +1413,11 @@ impl TreeRow {
         }
     }
 
-    fn build(&self, s: &State) -> El {
+    fn build(&self, s: &State, team: &TeamFlags) -> El {
         match self {
             Self::Folder { path, open } => {
-                folder_row(s, path, path.matches('/').count().min(3), *open)
+                let reviewed = team.folder_flagged(&s.ws, path);
+                folder_row(s, path, path.matches('/').count().min(3), *open, reviewed)
             }
             Self::Creating { depth } => {
                 let Some(edit) = s.rename.as_ref() else {
@@ -1326,7 +1436,9 @@ impl TreeRow {
                 } else {
                     ""
                 };
-                saved_row(s, &s.ws.requests[*index], *depth, active_id)
+                let request = &s.ws.requests[*index];
+                let reviewed = team.request_flagged(&s.ws, request);
+                saved_row(s, request, *depth, active_id, reviewed)
             }
             Self::Example {
                 request,
@@ -1429,6 +1541,7 @@ fn collections_tree(s: &State) -> El {
     let mut rows = Vec::new();
     if !items.is_empty() {
         let dark = neutral_kit().dark;
+        let team = s.team_flags();
         let items = std::rc::Rc::new(items);
         let keys = items.clone();
         rows.push(
@@ -1440,7 +1553,7 @@ fn collections_tree(s: &State) -> El {
                     items.len(),
                     tree_height(s),
                     move |s: &State, i| keys[i].key(s).into(),
-                    move |s: &State, i| with_appearance(dark, || items[i].build(s)),
+                    move |s: &State, i| with_appearance(dark, || items[i].build(s, &team)),
                 )
                 // Fixed-height rows need only one extra screen on each side.
                 .virtual_overscan(1., 0.65),

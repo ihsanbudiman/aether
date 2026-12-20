@@ -67,7 +67,11 @@ impl State {
             if let Some(deadline) = tab.recovery.observe(now, changed) {
                 if deadline <= now {
                     let key = tab.recovery.key.get_or_insert_with(model::id).clone();
-                    worker.checkpoint(key, tab.recovery.last.as_ref().unwrap().clone());
+                    let request = tab.recovery.last.as_ref().unwrap();
+                    match model::sharing::check_draft(&self.ws, request) {
+                        Ok(()) => worker.checkpoint(key, request.clone()),
+                        Err(e) => self.storage_error = e,
+                    }
                 } else {
                     tx.wake_at(deadline);
                 }
@@ -76,6 +80,30 @@ impl State {
         if !self.clear_checkpoints.is_empty() {
             self.persist();
         }
+    }
+
+    pub(super) fn keep_switch_drafts(&mut self) -> bool {
+        let Some(worker) = &self.worker else {
+            self.notify("Cannot keep drafts without workspace storage.");
+            return false;
+        };
+        let drafts: Vec<_> = self
+            .tabs
+            .iter_mut()
+            .filter(|t| t.edited())
+            .map(|t| {
+                let key = t.recovery.key.get_or_insert_with(model::id).clone();
+                (key, t.draft())
+            })
+            .collect();
+        for (_, draft) in &drafts {
+            if let Err(e) = model::sharing::check_draft(&self.ws, draft) {
+                self.notify(&e);
+                return false;
+            }
+        }
+        worker.private_drafts(drafts);
+        true
     }
 
     pub(super) fn discard_checkpoints(&mut self) {
@@ -94,12 +122,17 @@ impl State {
         self.dismiss();
         if restore {
             // Always fork. The original may have moved, changed or disappeared.
+            let blocked = self.team_flags().request_flagged(&self.ws, &row.request);
             let mut draft = row.request;
-            draft.id = model::id();
+            let to = model::id();
+            draft.id.clone_from(&to);
             draft.revision = 0;
             draft.name = format!("{} (recovered)", draft.name);
-            self.push(draft, true);
+            self.push_private_copy(draft);
             self.tab_mut().recovery.key = Some(row.tab);
+            if blocked && self.carry_team_flag(&to) {
+                self.write_snapshot(None);
+            }
             self.fields.clear();
         } else {
             self.clear_checkpoints.push(row.tab);

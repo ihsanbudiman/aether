@@ -27,6 +27,11 @@ Applies to the entire workspace, regardless of agent or editor. This is a native
 - **Focus:** `cargo test --locked -p model`, `cargo test --locked -p transport --test loopback`, `cargo test --locked -p desktop --bin desktop state::tests`, `cargo test --locked -p desktop --bin rune-run`. For CLI integration: `cargo build --locked --bin rune-run && python3 scripts/check-runner.py target/debug/rune-run` (default Cargo target directory).
 - **UI failures:** inspect `target/live-rest/failure.png`, numbered captures and `app.log`. The script drives a 1440×900 Xvfb window. If layout changes, verify which action moved and keep assertions on the observed HTTP calls, SQLite state or exported bytes. `scripts/live-ui.sh` drives `design-demo` with synthetic data, not the working client.
 - **Release:** see [README build instructions](README.md#build-and-test). `target/` is generated; don't edit it as source or ship local workspaces, logs or credentials.
+- **Distribution:** Prefer native installers for each supported platform.
+  Keep portable archives for automatic updates and compatibility.
+- **Release changes:** Verify packaging, installation and update compatibility
+  across all supported platforms, not only the local platform.
+- **Local macOS builds:** When the user asks to build Aether, install the release in `/Applications/Aether API Client.app` without asking again unless they request a build only. Back up the old app and verify the installed signature.
 
 ## Invariants and handoff
 
