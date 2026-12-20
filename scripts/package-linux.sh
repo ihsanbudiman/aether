@@ -311,10 +311,7 @@ Aether API Client — third-party licence summary
 UNAVAILABLE: this archive was packaged on a host where
 "cargo metadata --locked" could not be run (cargo and/or python3
 missing, or metadata generation failed: $METADATA_DESC), so no crate
-licences are listed here — including those of the workspace crates
-(desktop, model, transport, storage, protocol-client) and of the
-crates only protocol-client pulls in (tonic, prost,
-tokio-tungstenite, ...).
+licences are listed here for the workspace crates or their dependencies.
 
 This is a packaging-time omission, not a licence grant. The exact
 dependency set is pinned by Cargo.lock in the source distribution;

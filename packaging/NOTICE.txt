@@ -15,9 +15,10 @@ The binaries are built from the workspace crates in this project
 layout: "desktop" (Rune user interface and the "rune-run" CLI binary
 in desktop/src/bin/rune-run.rs), "model" (request templates,
 variables, import/export), "transport" (HTTP(S) execution),
-"storage" (local workspace database and credential-store adapter)
-and "protocol-client" (ephemeral WebSocket and gRPC sessions for the
-desktop Protocols dialog). This source snapshot does not contain a
+"storage" (local workspace database and credential-store adapter),
+"protocol-client" (WebSocket and gRPC sessions), "shared" (team
+request formats and validation) and "sync-client" (workspace sync
+and offline saves). This source snapshot does not contain a
 top-level LICENSE file for the application itself, so
 no licence for the application code is asserted by this notice; consult
 the project's distribution terms where you obtained the source.
@@ -31,8 +32,7 @@ packaging time from
 "cargo metadata --locked" (filtered to x86_64-unknown-linux-gnu). For
 each crate it lists the name, version, SPDX licence expression reported
 by cargo, source and repository where available. It covers every
-workspace crate — "desktop", "model", "transport", "storage" and
-"protocol-client" (marked [workspace]) — and every dependency,
+workspace crate (marked [workspace]) and every dependency,
 including the crates only "protocol-client" pulls in (for example
 tonic, prost/prost-reflect/protox and tokio-tungstenite, reported by
 cargo like any other crate). It is an index, not a reproduction of
@@ -62,8 +62,9 @@ Application data (workspace database "workspace.sqlite3" and its lock
 file, plus any additional workspaces under "workspaces/" listed in
 "workspaces.json") lives in the user's data directory — by default
 "$XDG_DATA_HOME/rune-api" or "~/.local/share/rune-api", overridable with
-RUNE_API_DATA_DIR. Uninstalling retains that directory unless explicitly
-run with --purge-data. The "rune-run" CLI creates no such data: it
+RUNE_API_DATA_DIR. Uninstalling retains application data by default.
+Even with --purge-data, pre-upgrade database backups remain on disk.
+The "rune-run" CLI creates no such data. It
 reads only the collection/dataset files named on its command line,
 never opens the workspace database or keyring, and prints a JSON
 report (without bodies, headers, or URLs) to stdout. Secrets marked

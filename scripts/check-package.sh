@@ -12,6 +12,9 @@ tar -xJf "$dist/$archive" -C "$tmp"
     cd "$tmp/$package"
     sha256sum --quiet -c SHA256SUMS
     grep -q '^Packages listed:' THIRD_PARTY_LICENSES.txt
+    for crate in shared sync-client; do
+        grep -Eq "^- $crate [^ ]+ \[workspace\]$" THIRD_PARTY_LICENSES.txt
+    done
     export RUNE_API_CLIENT_PREFIX="$tmp/clean prefix"
     export RUNE_API_DATA_DIR="$tmp/disposable data"
     bin="$RUNE_API_CLIENT_PREFIX/bin"
@@ -28,6 +31,8 @@ tar -xJf "$dist/$archive" -C "$tmp"
     secondary="$RUNE_API_DATA_DIR/workspaces/other"
     mkdir -p "$secondary/examples" "$RUNE_API_DATA_DIR/examples"
     touch "$RUNE_API_DATA_DIR"/{appearance.json,workspaces.json,workspace.sqlite3,workspaces.lock}
+    backup="$RUNE_API_DATA_DIR/workspace-v2-00000000-0000-4000-8000-000000000000.sqlite3"
+    touch "$backup"
     touch "$secondary"/{workspace.sqlite3,workspace.lock}
     touch "$RUNE_API_DATA_DIR/examples"/{one.rune-example,unrelated.txt}
     touch "$secondary/examples/two.rune-example"
@@ -52,6 +57,7 @@ tar -xJf "$dist/$archive" -C "$tmp"
     test ! -e "$RUNE_API_DATA_DIR/workspaces.json"
     test ! -e "$RUNE_API_DATA_DIR/workspaces.lock"
     test ! -e "$RUNE_API_DATA_DIR/workspace.sqlite3"
+    test -f "$backup"
     test ! -e "$RUNE_API_DATA_DIR/examples/one.rune-example"
     test ! -e "$secondary"
     test -f "$RUNE_API_DATA_DIR/examples/unrelated.txt"

@@ -10,7 +10,7 @@ members = set(data.get("workspace_members", []))
 # The id check is authoritative; the name check (for local-path
 # packages with no registry source) keeps protocol-client and friends
 # marked [workspace] even in metadata without workspace_members.
-WORKSPACE_NAMES = {"desktop", "model", "transport", "storage", "protocol-client"}
+WORKSPACE_NAMES = {"desktop", "model", "transport", "storage", "protocol-client", "shared", "sync-client"}
 
 def is_workspace(pkg):
     return pkg.get("id") in members or (
@@ -59,8 +59,7 @@ lines = [
     "One entry per crate (name + version), sorted by name. The licence",
     "string is the SPDX expression reported by cargo for that crate;",
     "full licence texts are published upstream (see Repository).",
-    "Entries marked [workspace] are this project's own crates:",
-    "desktop, model, transport, storage and protocol-client.",
+    "Entries marked [workspace] are this project's own crates.",
     "Crates used only through protocol-client (for example tonic,",
     "prost and tokio-tungstenite) are listed like any other crate.",
     "",

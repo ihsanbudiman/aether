@@ -3,8 +3,8 @@
 #
 # Removes only the files install.sh copied into the user's home
 # directory. Application data is RETAINED by default so an upgrade or
-# reinstall never loses saved work; pass --purge-data to delete the
-# local data directory as well. Never uses sudo.
+# reinstall keeps saved work. Pass --purge-data to remove active
+# databases, examples and preferences. Never uses sudo.
 #
 # Usage:
 #   ./uninstall.sh [--purge-data]
@@ -30,10 +30,10 @@ Destination directories match install.sh: $XDG_BIN_HOME or
 RUNE_API_CLIENT_PREFIX when set.
 
 Options:
-  --purge-data   ALSO delete the application data directory
-                 ($RUNE_API_DATA_DIR, or $XDG_DATA_HOME/rune-api, or
-                 ~/.local/share/rune-api). Off by default: without this
-                 flag your saved requests are kept.
+  --purge-data   Also delete active databases, saved examples and
+                 preferences from $RUNE_API_DATA_DIR, $XDG_DATA_HOME/rune-api
+                 or ~/.local/share/rune-api. Pre-upgrade database backups
+                 remain on disk and can contain saved requests.
   --keep-data    Keep application data (the default).
   -h, --help     Show this help.
 
@@ -188,11 +188,11 @@ if [ "$PURGE_DATA" -eq 1 ]; then
         rmdir -- "$APP_DATA_DIR/workspaces" 2>/dev/null || true
         rm -f -- "$APP_DATA_DIR/workspaces.lock"
         rmdir -- "$APP_DATA_DIR" 2>/dev/null || true
-        printf 'purged application data: %s\n' "$APP_DATA_DIR"
+        printf 'removed active application data from %s (pre-upgrade backups are retained)\n' "$APP_DATA_DIR"
     else
         printf 'no application data to purge at: %s\n' "$APP_DATA_DIR"
     fi
 else
     printf 'kept application data: %s\n' "$APP_DATA_DIR"
-    printf 'to delete it too, re-run: uninstall.sh --purge-data\n'
+    printf 'to remove active data and keep pre-upgrade backups, run uninstall.sh --purge-data\n'
 fi

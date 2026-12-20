@@ -194,7 +194,7 @@ This removes only the installed files (`~/.local/bin/rune-api-client`,
 icon) and **retains your application data** by default, so
 reinstalling or upgrading never loses saved work.
 
-To also delete the local application data, say so explicitly:
+To also delete active workspace databases, saved examples and preferences, run
 
 ```sh
 ./uninstall.sh --purge-data
@@ -203,7 +203,9 @@ To also delete the local application data, say so explicitly:
 Close all Aether instances before using `--purge-data`. The uninstaller
 checks the workspace list and writer locks before removing known databases,
 saved examples, workspace registrations and appearance preferences. It
-leaves unrelated files in place. Remove saved secrets separately through
+keeps pre-upgrade backups (`workspace-v1-*.sqlite3` or `workspace-v2-*.sqlite3`)
+beside each original database, along with unrelated files. These backups can
+contain saved requests. Remove saved secrets separately through
 your desktop keyring tool under the label "Aether API Client".
 
 ## Data and secrets
@@ -223,6 +225,9 @@ Manual checks also contact GitHub. These requests send no
 workspace data, cookies or API credentials. Other connections depend
 on your actions.
 
+- after you connect a shared workspace, Aether checks the server for updates
+  in the background and uploads saved changes, even when another workspace
+  is open. Environments, marked secrets and unsaved drafts stay local.
 - the desktop app sends an HTTP request when you choose **Send**
   (the URL is the request's, after variable expansion),
 - the **WebSocket** dialog connects to the address you enter. A **gRPC**
