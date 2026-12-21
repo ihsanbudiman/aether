@@ -56,8 +56,11 @@ def mac_dmg(stage, output):
     # sips does not load external images from SVG files.
     svg = stage.parent / "background.svg"
     template = Path("packaging/dmg-background.svg").read_text()
-    portrait = base64.b64encode(Path("packaging/hermes-dark.png").read_bytes()).decode("ascii")
-    svg.write_text(template.replace("hermes-dark.png", f"data:image/png;base64,{portrait}"))
+    artwork = Path("packaging/aether-dark.webp")
+    if template.count(f'xlink:href="{artwork.name}"') != 1:
+        raise SystemExit("Missing Aether portrait in the DMG template")
+    portrait = base64.b64encode(artwork.read_bytes()).decode("ascii")
+    svg.write_text(template.replace(artwork.name, f"data:image/webp;base64,{portrait}"))
     run("sips", "-s", "format", "png", svg, "--out", retina)
     run("sips", "-Z", "720", retina, "--out", background)
     dmgbuild.build_dmg(str(output), APP, settings={
@@ -69,7 +72,7 @@ def mac_dmg(stage, output):
         "window_rect": ((120, 120), (720, 360)),
         "icon_size": 104,
         "text_size": 14,
-        "icon_locations": {app.name: (108, 171), "Applications": (328, 171)},
+        "icon_locations": {app.name: (108, 168), "Applications": (308, 168)},
     })
     mount = stage.parent / "mounted"
     mount.mkdir()

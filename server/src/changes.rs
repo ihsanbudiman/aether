@@ -69,7 +69,7 @@ fn condition(headers: &HeaderMap, create: bool) -> Result<Option<i64>> {
     let mut values = headers.get_all(required).iter();
     let value = values
         .next()
-        .ok_or(Error(StatusCode::PRECONDITION_REQUIRED))?;
+        .ok_or(Error::new(StatusCode::PRECONDITION_REQUIRED))?;
     if values.next().is_some() || headers.contains_key(forbidden) {
         return Err(Error::BAD_INPUT);
     }
@@ -155,7 +155,7 @@ fn snapshot_entry_bytes(
         .len() as i64;
     let metadata = ATTRIBUTION * (other_count + 1) + author_bytes;
     if ENVELOPE + other_bytes + entry_bytes + metadata > SNAPSHOT_LIMIT {
-        return Err(Error(StatusCode::PAYLOAD_TOO_LARGE));
+        return Err(Error::new(StatusCode::PAYLOAD_TOO_LARGE));
     }
     Ok(entry_bytes as i32)
 }
@@ -184,7 +184,7 @@ impl Change {
                 return Err(Error::CONFLICT);
             }
             if item.id != id || item.validate().is_err() {
-                return Err(Error(StatusCode::UNPROCESSABLE_ENTITY));
+                return Err(Error::new(StatusCode::UNPROCESSABLE_ENTITY));
             }
         }
         let base = condition(headers, method == Method::PUT)?;
@@ -335,7 +335,7 @@ impl Change {
                 revision: revision as u64,
                 version: self.base.ok_or(Error::INTERNAL)? as u64,
             }),
-            Err(error @ (Error::CONFLICT | Error::STALE)) => Err(error),
+            Err(error) if error == Error::CONFLICT || error == Error::STALE => Err(error),
             Err(error) => return Err(error),
         };
         let (status, revision, version) = match &result {
@@ -344,7 +344,7 @@ impl Change {
                 Some(receipt.revision as i64),
                 Some(receipt.version as i64),
             ),
-            Err(error) => (error.0.as_u16() as i16, None, None),
+            Err(error) => (error.status.as_u16() as i16, None, None),
         };
         sqlx::query(
             "INSERT INTO operations (workspace_id, member_id, operation_id, fingerprint, status, revision, version)

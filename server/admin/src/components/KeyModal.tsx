@@ -35,7 +35,10 @@ export function KeyModal({ state, csrf, now, initialMember, onClose, onExpired }
 
   const member = state.members.find(m => m.id === memberId);
   const activeKeys = state.keys.filter(
-    k => k.member_id === memberId && keyStatus(k, now) === "active",
+    k =>
+      k.member_id === memberId &&
+      (k.kind ?? "api_key") !== "session" &&
+      keyStatus(k, now) === "active",
   );
   const memberWorkspaces = state.memberships
     .filter(m => m.member_id === memberId)
@@ -150,7 +153,15 @@ export function KeyModal({ state, csrf, now, initialMember, onClose, onExpired }
                   {memberWorkspaces.map(({ workspace, role }) => (
                     <span key={workspace?.id ?? role} className="pill">
                       {workspace?.name ?? "Workspace"}
-                      <span className="pill-meta">{role === "editor" ? "Editor" : "Viewer"}</span>
+                      <span className="pill-meta">
+                        {role === "viewer" || role === "editor"
+                          ? role === "editor"
+                            ? "Editor"
+                            : "Viewer"
+                          : workspace?.default_role === "editor"
+                            ? "Editor"
+                            : "Viewer"}
+                      </span>
                     </span>
                   ))}
                 </div>

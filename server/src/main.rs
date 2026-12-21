@@ -5,6 +5,9 @@ mod admin;
 mod api;
 mod auth;
 mod changes;
+mod credentials;
+mod domain;
+mod limits;
 #[cfg(test)]
 mod tests;
 
@@ -28,9 +31,17 @@ use shared::{API_VERSION, Info};
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use tokio::fs;
 
+use limits::{AccountBackstop, TrustedProxies};
+
 #[tokio::main]
 async fn main() -> Result<(), &'static str> {
     let public_origin = configured_origin()?;
+    let trusted_proxies = env::var("AETHER_TRUSTED_PROXIES")
+        .ok()
+        .map(|raw| TrustedProxies::parse(&raw))
+        .transpose()
+        .map_err(|_| "Invalid AETHER_TRUSTED_PROXIES.")?
+        .unwrap_or_default();
     let listen: SocketAddr = env::var("AETHER_LISTEN")
         .unwrap_or_else(|_| "127.0.0.1:8080".into())
         .parse()
@@ -57,12 +68,25 @@ async fn main() -> Result<(), &'static str> {
             .fetch_one(&pool)
             .await
             .map_err(|_| "Cannot load the server identity.")?;
+    let has_admin: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM admin_account WHERE singleton)")
+            .fetch_one(&pool)
+            .await
+            .map_err(|_| "Cannot load the admin account.")?;
     let info = Arc::new(RwLock::new(Info {
         instance_id,
         name: stored_name.unwrap_or(default_name),
         versions: vec![API_VERSION],
+        setup_required: !has_admin,
     }));
-    let app = router(pool, public_origin, admin_dir, info);
+    let app = router(
+        pool,
+        public_origin,
+        admin_dir,
+        info,
+        trusted_proxies,
+        AccountBackstop::new(),
+    );
     let listener = tokio::net::TcpListener::bind(listen)
         .await
         .map_err(|_| "Cannot bind AETHER_LISTEN.")?;
@@ -122,14 +146,22 @@ fn router(
     public_origin: Option<String>,
     admin_dir: PathBuf,
     info: Arc<RwLock<Info>>,
+    trusted: TrustedProxies,
+    backstop: AccountBackstop,
 ) -> Router {
     Router::new()
         .route("/", get(async || Redirect::temporary("/admin/")))
         .nest(
             "/admin/api",
-            admin::router(pool.clone(), public_origin, info.clone()),
+            admin::router(
+                pool.clone(),
+                public_origin,
+                info.clone(),
+                trusted.clone(),
+                backstop.clone(),
+            ),
         )
-        .nest("/v1", api::router(pool, info))
+        .nest("/v1", api::router(pool, info, trusted, backstop))
         .fallback(move |method, uri| static_file(admin_dir, method, uri))
         .layer(middleware::from_fn(security_headers))
 }

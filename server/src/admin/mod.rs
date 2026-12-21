@@ -1,13 +1,19 @@
 //! Browser-only management API. A desktop bearer key never authenticates here.
 mod changes;
 mod credentials;
+mod member;
+pub(crate) use credentials::{consume_recovery, unused_step};
 mod sessions;
 
-use std::sync::{Arc, RwLock};
+use std::{
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    sync::{Arc, Mutex, RwLock},
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Request, State, rejection::JsonRejection},
+    extract::{ConnectInfo, DefaultBodyLimit, Request, State, rejection::JsonRejection},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -16,13 +22,26 @@ use axum::{
 use serde_json::{Value, json};
 use shared::Info;
 use sqlx::{PgConnection, PgPool};
-use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::limits::{AccountBackstop, Counter, LoginFailures, TrustedProxies, normalize_client_ip};
+
+#[derive(Clone, Copy)]
+pub(super) struct ClientIp(pub(super) IpAddr);
+
+pub(super) struct AdminLimits {
+    pub(super) setup_attempts: Counter<IpAddr>,
+    pub(super) login_attempts: Counter<IpAddr>,
+    pub(super) password_attempts: Counter<IpAddr>,
+    pub(super) login_failures: LoginFailures,
+}
 
 #[derive(Clone)]
 struct Admin {
     pool: PgPool,
     origin: Option<String>,
     info: Arc<RwLock<Info>>,
+    trusted: TrustedProxies,
+    limits: Arc<Mutex<AdminLimits>>,
 }
 
 impl Admin {
@@ -64,16 +83,36 @@ impl Admin {
         self.info.write().expect("server info lock poisoned").name = name;
     }
 
+    fn set_setup_complete(&self) {
+        self.info
+            .write()
+            .expect("server info lock poisoned")
+            .setup_required = false;
+    }
+
     fn info_snapshot(&self) -> Info {
         self.info.read().expect("server info lock poisoned").clone()
     }
 }
 
-pub fn router(pool: PgPool, public_origin: Option<String>, info: Arc<RwLock<Info>>) -> Router {
+pub fn router(
+    pool: PgPool,
+    public_origin: Option<String>,
+    info: Arc<RwLock<Info>>,
+    trusted: TrustedProxies,
+    backstop: AccountBackstop,
+) -> Router {
     let admin = Admin {
         pool,
         origin: public_origin,
         info,
+        trusted,
+        limits: Arc::new(Mutex::new(AdminLimits {
+            setup_attempts: Counter::new(crate::limits::LOGIN_FAILURE_WINDOW, 10),
+            login_attempts: Counter::new(crate::limits::LOGIN_FAILURE_WINDOW, 10),
+            password_attempts: Counter::new(crate::limits::LOGIN_FAILURE_WINDOW, 10),
+            login_failures: LoginFailures::with_backstop(backstop),
+        })),
     };
     Router::new()
         .route("/session", get(sessions::session))
@@ -87,15 +126,34 @@ pub fn router(pool: PgPool, public_origin: Option<String>, info: Arc<RwLock<Info
         .route("/state", get(changes::state))
         .route("/settings", post(changes::update_settings))
         .route("/workspaces", post(changes::manage::<changes::Workspace>))
-        .route("/members", post(changes::manage::<changes::Member>))
+        .route("/members", post(changes::save_member))
+        .route("/members/bulk", post(changes::bulk_members))
         .route("/access", post(changes::manage::<changes::Access>))
         .route("/keys", post(changes::manage::<changes::Issue>))
         .route("/revoke", post(changes::manage::<changes::Revoke>))
+        .route("/me/state", get(member::state))
+        .route("/me/password", post(sessions::change_own_password))
+        .route("/me/workspaces", post(member::create_workspace))
+        .route("/me/workspaces/{workspace}", post(member::update_workspace))
+        .route(
+            "/me/workspaces/{workspace}/members",
+            get(member::list_access).post(member::invite_member),
+        )
+        .route(
+            "/me/workspaces/{workspace}/members/{member_id}/role",
+            post(member::update_member_role),
+        )
+        .route(
+            "/me/workspaces/{workspace}/members/{member_id}/remove",
+            post(member::remove_member),
+        )
+        .route("/me/keys", post(member::create_key))
+        .route("/me/keys/revoke", post(member::revoke_key))
         .fallback(async || Error::NOT_FOUND)
         .method_not_allowed_fallback(async || {
             Error::new(StatusCode::METHOD_NOT_ALLOWED, "Invalid method.")
         })
-        .layer(DefaultBodyLimit::max(16 * 1024))
+        .layer(DefaultBodyLimit::max(64 * 1024))
         .layer(middleware::from_fn_with_state(admin.clone(), protect))
         .with_state(admin)
 }
@@ -114,6 +172,11 @@ impl Error {
     const SESSION: Self = Self::new(
         StatusCode::UNAUTHORIZED,
         "Your session has expired. Please sign in again.",
+    );
+    const ADMIN_ONLY: Self = Self::new(StatusCode::FORBIDDEN, "Administrator access required.");
+    const PASSWORD_CHANGE_REQUIRED: Self = Self::new(
+        StatusCode::FORBIDDEN,
+        "Change your password before continuing.",
     );
     const DENIED: Self = Self::new(StatusCode::FORBIDDEN, "Invalid origin or CSRF token.");
     const NOT_FOUND: Self = Self::new(StatusCode::NOT_FOUND, "Not found.");
@@ -235,7 +298,7 @@ fn check_request(
     if headers.contains_key(header::AUTHORIZATION) {
         return Err(Error::SESSION);
     }
-    if method == Method::POST {
+    if !matches!(*method, Method::GET | Method::HEAD) {
         let cookie = sessions::cookie(headers).ok_or(Error::DENIED)?;
         let token = one_header(headers, "x-csrf-token").ok_or(Error::DENIED)?;
         if !credentials::valid_csrf(cookie, token) {
@@ -255,7 +318,14 @@ fn check_request(
     Ok(())
 }
 
-async fn protect(State(admin): State<Admin>, request: Request, next: Next) -> Response {
+async fn protect(State(admin): State<Admin>, mut request: Request, next: Next) -> Response {
+    let peer = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|addr| addr.0.ip())
+        .unwrap_or(Ipv4Addr::UNSPECIFIED.into());
+    let client = normalize_client_ip(admin.trusted.client_ip(peer, request.headers()));
+    request.extensions_mut().insert(ClientIp(client));
     let mut response =
         match check_request(request.headers(), request.method(), admin.origin.as_deref()) {
             Ok(()) => next.run(request).await,
@@ -287,5 +357,7 @@ async fn audit(
     Ok(())
 }
 
+#[cfg(test)]
+mod member_console_tests;
 #[cfg(test)]
 mod tests;

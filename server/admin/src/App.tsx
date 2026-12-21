@@ -10,9 +10,11 @@ import {
   X,
 } from "lucide-react";
 import * as api from "./api";
+import { MemberConsole } from "./MemberConsole";
 import { ActivityPage } from "./pages/ActivityPage";
 import { AuthPage } from "./pages/AuthPage";
 import { ConfigurationPage } from "./pages/ConfigurationPage";
+import { ForcePasswordChangePage } from "./pages/ForcePasswordChangePage";
 import { KeysPage } from "./pages/KeysPage";
 import { MembersPage } from "./pages/MembersPage";
 import { WorkspacesPage } from "./pages/WorkspacesPage";
@@ -92,11 +94,19 @@ export function App() {
   }, [refreshSession]);
 
   useEffect(() => {
-    if (!session?.authenticated) return;
+    if (!session?.authenticated || session.kind !== "admin" || session.must_change_password) {
+      return;
+    }
     void refreshState();
     const timer = window.setInterval(() => setNow(Math.floor(Date.now() / 1000)), 15_000);
     return () => window.clearInterval(timer);
-  }, [session?.authenticated, session?.csrf, refreshState]);
+  }, [
+    session?.authenticated,
+    session?.kind,
+    session?.must_change_password,
+    session?.csrf,
+    refreshState,
+  ]);
 
   async function handleLogout() {
     if (!session || sessionBusy) return;
@@ -155,6 +165,40 @@ export function App() {
         onExpired={async message => {
           await refreshSession(message);
         }}
+      />
+    );
+  }
+
+  if (session.must_change_password) {
+    return (
+      <ForcePasswordChangePage
+        session={session}
+        busy={sessionBusy}
+        onDone={async message => {
+          if (message) setToast(message);
+          await refreshSession();
+        }}
+        onExpired={async message => {
+          await refreshSession(message);
+        }}
+        onSignOut={handleLogout}
+      />
+    );
+  }
+
+  if (session.kind === "member") {
+    return (
+      <MemberConsole
+        session={session}
+        notice={notice}
+        toast={toast}
+        onNotice={setNotice}
+        onToast={setToast}
+        sessionBusy={sessionBusy}
+        onLogout={handleLogout}
+        onRefreshSession={refreshSession}
+        theme={theme}
+        onThemeChange={setTheme}
       />
     );
   }

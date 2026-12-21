@@ -13,10 +13,17 @@ fn history_pages_are_bounded_and_cursors_do_not_wrap_to_negative_ids() {
 
 #[test]
 fn membership_identifies_the_member_even_without_workspace_access() {
-    let value = serde_json::json!({"member_id":"m", "member_name":"Mira", "workspaces":[]});
-    let member: Memberships = serde_json::from_value(value.clone()).unwrap();
+    let old = serde_json::json!({"member_id":"m", "member_name":"Mira", "workspaces":[]});
+    let member: Memberships = serde_json::from_value(old).unwrap();
     assert_eq!(member.member_name, "Mira");
-    assert_eq!(serde_json::to_value(member).unwrap(), value);
+    assert_eq!(member.member_email, "");
+    assert!(!member.is_server_admin);
+    assert!(!member.must_change_password);
+    let value = serde_json::to_value(member).unwrap();
+    assert_eq!(value["member_id"], "m");
+    assert_eq!(value["member_name"], "Mira");
+    assert_eq!(value["workspaces"], serde_json::json!([]));
+    assert_eq!(value["member_email"], "");
 }
 
 #[test]
@@ -107,4 +114,83 @@ fn workspace_and_item_conditional_reads_use_distinct_etags() {
     assert!(current(&headers, "\"11\""));
     assert!(!current(&headers, "\"12\""));
     assert!(!current(&headers, "\"workspace-13\""));
+}
+
+#[test]
+fn new_wire_requests_reject_malformed_json_unknown_fields_and_missing_nullable_role() {
+    use shared::{
+        ChangePasswordRequest, CreateWorkspaceRequest, InviteMemberRequest, LoginRequest,
+        SetupRequest, UpdateMemberRoleRequest, UpdateWorkspaceRequest,
+    };
+    let parse = |input: &str| serde_json::from_str::<serde_json::Value>(input);
+    assert!(parse("{").is_err());
+    assert!(
+        serde_json::from_str::<CreateWorkspaceRequest>(
+            r#"{"name":"Team","default_role":"viewer","extra":1}"#
+        )
+        .is_err()
+    );
+    assert!(
+        serde_json::from_str::<CreateWorkspaceRequest>(r#"{"name":"Team","default_role":"admin"}"#)
+            .is_err()
+    );
+    assert!(serde_json::from_str::<UpdateWorkspaceRequest>(r#"{"name":"Team"}"#).is_ok());
+    assert!(
+        serde_json::from_str::<UpdateWorkspaceRequest>(r#"{"default_role":"editor","extra":true}"#)
+            .is_err()
+    );
+    assert!(
+        serde_json::from_str::<InviteMemberRequest>(r#"{"email":"mira@example.com","extra":1}"#)
+            .is_err()
+    );
+    assert!(serde_json::from_str::<UpdateMemberRoleRequest>(r#"{}"#).is_err());
+    assert_eq!(
+        serde_json::from_str::<UpdateMemberRoleRequest>(r#"{"role":null}"#)
+            .unwrap()
+            .role,
+        None
+    );
+    assert!(
+        serde_json::from_str::<UpdateMemberRoleRequest>(r#"{"role":"viewer","extra":1}"#).is_err()
+    );
+    assert!(serde_json::from_str::<LoginRequest>(r#"{"email":"a@b.com"}"#).is_err());
+    assert!(
+        serde_json::from_str::<SetupRequest>(
+            r#"{"email":"a@b.com","password":"synthetic-password","unknown":1}"#
+        )
+        .is_err()
+    );
+    assert!(
+        serde_json::from_str::<ChangePasswordRequest>(
+            r#"{"current_password":"synthetic","new_password":"synthetic-new","extra":1}"#
+        )
+        .is_err()
+    );
+    for bad in ["not-a-uuid", "", "123e4567-e89b-12d3-a456-42661417400"] {
+        assert!(!valid_id(bad), "{bad}");
+    }
+    assert!(valid_id("123e4567-e89b-12d3-a456-426614174001"));
+}
+
+#[test]
+fn account_key_dto_defaults_current_for_older_servers_and_serializes_it() {
+    let old: AccountKey = serde_json::from_value(serde_json::json!({
+        "id": "key",
+        "expires_at": null,
+        "revoked": false,
+        "kind": "api_key",
+    }))
+    .unwrap();
+    assert!(!old.current);
+    let value = serde_json::to_value(&old).unwrap();
+    assert_eq!(value["current"], false);
+    let current: AccountKey = serde_json::from_value(serde_json::json!({
+        "id": "key",
+        "expires_at": null,
+        "revoked": false,
+        "kind": "session",
+        "current": true,
+    }))
+    .unwrap();
+    assert!(current.current);
 }

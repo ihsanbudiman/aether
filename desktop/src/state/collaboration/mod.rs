@@ -7,16 +7,18 @@ mod vault;
 
 use super::{Dialog, SavePrompt, State};
 pub(crate) use backend::Link;
-use backend::Selection;
+use backend::{Selection, ServerAccount};
 use model::sharing;
+use shared::{Assignment, Role, WorkspaceAccess};
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     rc::Rc,
+    sync::Mutex,
     thread,
     time::{Duration, Instant},
 };
-use sync_client::{Choice, Conflict};
+use sync_client::{Choice, Client, Conflict};
 
 type Completion = Box<dyn FnOnce(&mut State) + Send>;
 
@@ -102,6 +104,15 @@ impl TeamFlags {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(super) enum ConnectMode {
+    #[default]
+    Password,
+    ApiKey,
+    FirstRunSetup,
+    ForcePasswordChange,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum SyncTone {
     Ok,
@@ -121,12 +132,21 @@ pub(super) struct PendingDisconnect {
     pub account: String,
     pub forget_key: bool,
     pub reopen_connections: bool,
+    pub sign_out: bool,
+    pub origin: String,
+    pub instance_id: String,
+    pub token: Option<String>,
+    pub session: bool,
 }
 
 #[derive(Default)]
 pub(super) struct Team {
     links: BTreeMap<String, Link>,
     keys: BTreeMap<String, String>,
+    accounts: BTreeMap<String, ServerAccount>,
+    available: BTreeMap<String, Vec<Assignment>>,
+    account_poll: BTreeMap<String, Instant>,
+    account_jobs: BTreeSet<String>,
     jobs: Vec<thread::JoinHandle<Completion>>,
     schedule: BTreeMap<String, Schedule>,
     busy: bool,
@@ -138,6 +158,27 @@ pub(super) struct Team {
     trust_cards: Vec<panel::TrustCard>,
     flag_cache: RefCell<Rc<TeamFlags>>,
     pub(super) pending_disconnect: Option<PendingDisconnect>,
+    connect_mode: ConnectMode,
+    connect_email: String,
+    connect_name: String,
+    connect_password: String,
+    connect_password_confirm: String,
+    connect_server_name: String,
+    pending_password: String,
+    password_account: Option<String>,
+    create_account: Option<String>,
+    create_default_role: Role,
+    access_target: Option<(String, String, String)>,
+    access_state: Option<WorkspaceAccess>,
+    invite_email: String,
+    invite_role: Option<Role>,
+    account_keys: BTreeMap<String, Vec<shared::AccountKey>>,
+    key_jobs: BTreeSet<String>,
+    create_key_account: Option<String>,
+    create_key_label: String,
+    create_key_days: String,
+    created_key: Option<shared::CreatedKey>,
+    otp_input: String,
 }
 
 #[derive(Default)]
@@ -197,6 +238,47 @@ impl Team {
             .collect()
     }
 
+    fn account_due(&self, now: Instant) -> Vec<String> {
+        let mut occupied: BTreeSet<String> = self
+            .links
+            .iter()
+            .filter(|(id, _)| self.schedule.get(*id).is_some_and(|s| s.running))
+            .map(|(_, l)| l.origin.clone())
+            .collect();
+        for key in &self.account_jobs {
+            if let Some(account) = self.accounts.get(key) {
+                occupied.insert(account.origin.clone());
+            }
+        }
+        let mut candidates: Vec<_> = self
+            .accounts
+            .iter()
+            .filter(|(key, account)| {
+                !self
+                    .links
+                    .values()
+                    .any(|l| !l.detached && !l.locked && l.account() == **key)
+                    && !self.account_jobs.contains(*key)
+                    && self.account_poll.get(*key).is_none_or(|next| *next <= now)
+                    && !occupied.contains(&account.origin)
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        candidates.sort_by_key(|key| self.account_poll.get(key).copied());
+        let mut result = Vec::new();
+        for key in candidates {
+            if result.len() >= 4usize.saturating_sub(self.jobs.len()) {
+                break;
+            }
+            if let Some(account) = self.accounts.get(&key)
+                && occupied.insert(account.origin.clone())
+            {
+                result.push(key);
+            }
+        }
+        result
+    }
+
     pub(super) fn load(&mut self, workspaces: &[storage::WorkspaceInfo]) -> Result<(), String> {
         let mut result = Ok(());
         for info in workspaces {
@@ -207,6 +289,24 @@ impl Team {
                 Ok(None) => (),
                 Err(e) => result = Err(format!("Cannot load {}: {e}", info.name)),
             }
+        }
+        for account in ServerAccount::load_accounts() {
+            self.accounts.insert(account.account_key(), account);
+        }
+        for link in self.links.values() {
+            let key = link.account();
+            self.accounts.entry(key).or_insert_with(|| ServerAccount {
+                origin: link.origin.clone(),
+                instance_id: link.instance_id.clone(),
+                server_name: String::new(),
+                member_id: link.member_id.clone(),
+                member_name: link.member_name.clone(),
+                member_email: link.member_email.clone(),
+                is_server_admin: false,
+                must_change_password: false,
+                session: false,
+                announced: Vec::new(),
+            });
         }
         result
     }
@@ -221,16 +321,166 @@ impl Team {
     }
 
     pub(super) fn dismiss(&mut self) {
+        if self.connect_mode == ConnectMode::ForcePasswordChange
+            && let Some(selection) = self.selection.take()
+        {
+            cleanup_orphaned_selection(&selection, false, None);
+        }
         self.attempt += 1;
         self.selection = None;
         self.review = None;
         self.merge = false;
         self.trust.clear();
         self.trust_cards.clear();
+        self.connect_mode = ConnectMode::Password;
+        self.connect_email.clear();
+        self.connect_name.clear();
+        self.connect_password.clear();
+        self.connect_password_confirm.clear();
+        self.connect_server_name.clear();
+        self.pending_password.clear();
+        self.password_account = None;
+        self.create_account = None;
+        self.create_default_role = Role::Viewer;
+        self.access_target = None;
+        self.access_state = None;
+        self.invite_email.clear();
+        self.invite_role = None;
+        self.create_key_account = None;
+        self.create_key_label.clear();
+        self.create_key_days.clear();
+        self.created_key = None;
+        self.otp_input.clear();
     }
 
     pub(super) fn spawn(&mut self, job: impl FnOnce() -> Completion + Send + 'static) {
         self.jobs.push(thread::spawn(job));
+    }
+}
+
+static ORPHANED_TOKENS: Mutex<BTreeMap<String, BTreeMap<String, Option<String>>>> =
+    Mutex::new(BTreeMap::new());
+
+fn orphaned_tokens()
+-> std::sync::MutexGuard<'static, BTreeMap<String, BTreeMap<String, Option<String>>>> {
+    ORPHANED_TOKENS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+pub(super) fn remember_orphaned(account: &str, token: &str, previous: Option<&str>) {
+    orphaned_tokens()
+        .entry(account.to_owned())
+        .or_default()
+        .insert(token.to_owned(), previous.map(str::to_owned));
+}
+
+pub(super) fn forget_orphaned(account: &str, token: &str) {
+    let mut guard = orphaned_tokens();
+    if let Some(tokens) = guard.get_mut(account) {
+        tokens.remove(token);
+        if tokens.is_empty() {
+            guard.remove(account);
+        }
+    }
+}
+
+fn resolve_previous(account: &str, previous: Option<String>) -> Option<String> {
+    let guard = orphaned_tokens();
+    let Some(tokens) = guard.get(account) else {
+        return previous;
+    };
+    let mut current = previous;
+    let mut seen = BTreeSet::new();
+    while let Some(token) = current {
+        if !seen.insert(token.clone()) {
+            return None;
+        }
+        match tokens.get(&token) {
+            Some(previous) => current = previous.clone(),
+            None => return Some(token),
+        }
+    }
+    None
+}
+
+pub(super) fn store_key_for(account: &str, token: &str) -> (bool, Option<String>) {
+    if cfg!(windows) {
+        return (false, None);
+    }
+    match vault::swap(account, token) {
+        Ok(previous) => (true, resolve_previous(account, previous)),
+        Err(_) => (false, None),
+    }
+}
+
+pub(super) fn restore_after_orphan(
+    account: &str,
+    token: &str,
+    stored: bool,
+    previous: Option<String>,
+) {
+    if stored && !cfg!(windows) {
+        match previous.filter(|previous| previous != token) {
+            Some(previous) => {
+                let _ = vault::replace_if(account, token, &previous);
+            }
+            None => {
+                let _ = vault::remove_if(account, token);
+            }
+        }
+    }
+}
+
+fn cleanup_orphaned_selection(selection: &Selection, stored: bool, previous_token: Option<String>) {
+    cleanup_orphaned(selection, stored, previous_token, false);
+}
+
+/// Like [`cleanup_orphaned_selection`], for a cancelled forced password change that the
+/// server already completed. The change revokes the account's other *sessions* but not
+/// its manual API keys, so the previous token is restored only if the server still
+/// accepts it.
+fn cleanup_orphaned_after_password_change(
+    selection: &Selection,
+    stored: bool,
+    previous_token: Option<String>,
+) {
+    cleanup_orphaned(selection, stored, previous_token, true);
+}
+
+fn cleanup_orphaned(
+    selection: &Selection,
+    stored: bool,
+    previous_token: Option<String>,
+    verify_previous: bool,
+) {
+    let origin = selection.origin.clone();
+    let instance_id = selection.instance_id.clone();
+    let account = selection.account();
+    let token = selection.key.clone();
+    remember_orphaned(&account, &token, previous_token.as_deref());
+    thread::spawn(move || {
+        let previous_token = if verify_previous {
+            previous_token.filter(|previous| previous_still_valid(&origin, &instance_id, previous))
+        } else {
+            previous_token
+        };
+        restore_after_orphan(&account, &token, stored, previous_token);
+        if let Ok(client) = Client::new(&origin, &token, Some(&instance_id)) {
+            let _ = client.logout();
+        }
+        forget_orphaned(&account, &token);
+    });
+}
+
+/// A previous token is dropped only when the server definitively rejects it (401).
+/// Network errors keep it, so an offline check never loses a working key.
+fn previous_still_valid(origin: &str, instance_id: &str, previous: &str) -> bool {
+    match Client::new(origin, previous, Some(instance_id)) {
+        Ok(client) => !matches!(client.memberships(), Err(error) if error.status() == Some(401)),
+        // Connecting only reads the public server info, so a failure there says nothing
+        // about the token itself.
+        Err(_) => true,
     }
 }
 
@@ -371,6 +621,34 @@ impl State {
                 ))
             })
             .collect();
+        for (account_key, assignments) in &self.team.available {
+            let Some(account) = self.team.accounts.get(account_key) else {
+                continue;
+            };
+            for assignment in assignments {
+                let linked = self
+                    .team
+                    .links
+                    .values()
+                    .any(|l| l.account() == *account_key && l.workspace_id == assignment.id);
+                if linked {
+                    continue;
+                }
+                let owner = assignment.owner_id.as_deref() == Some(account.member_id.as_str());
+                let label = if owner {
+                    "Owner"
+                } else if account.is_server_admin {
+                    "Admin access"
+                } else {
+                    "Invited"
+                };
+                rows.push((
+                    account.origin.clone(),
+                    format!("{} · {:?} · {label}", assignment.name, assignment.role),
+                    format!("remote|{account_key}|{}", assignment.id),
+                ));
+            }
+        }
         rows.sort_by(|a, b| a.0.cmp(&b.0));
         rows
     }
@@ -624,9 +902,15 @@ impl State {
                 changed = true;
             }
         }
+        if !self.team.busy && self.team.jobs.len() < 4 {
+            for key in self.team.account_due(Instant::now()) {
+                self.poll_account(key);
+                changed = true;
+            }
+        }
         if !self.team.jobs.is_empty() {
             tx.wake_at(now + 0.08)
-        } else if !self.team.links.is_empty() {
+        } else if !self.team.links.is_empty() || !self.team.accounts.is_empty() {
             tx.wake_at(now + 1.)
         }
         changed
@@ -662,8 +946,8 @@ impl State {
                         {
                             return Err("Sync paused. Save local changes first.".into());
                         }
-                        link.exchange(&key)?;
-                        Ok(link)
+                        let memberships = link.exchange(&key)?;
+                        Ok((link, Some(memberships)))
                     } else {
                         // Never hold a workspace lock over a network call. Reopen and
                         // compare the generation before committing to an inactive copy.
@@ -675,23 +959,23 @@ impl State {
                             || live.detached
                             || live.locked
                         {
-                            return Ok(live);
+                            return Ok((live, None));
                         }
-                        live.exchange(&key)?;
+                        let memberships = live.exchange(&key)?;
                         if live.generation == generation {
-                            return Ok(live);
+                            return Ok((live, Some(memberships)));
                         }
                         let mut store = storage::Store::open(&id)?;
                         let latest = Link::load(&store)?.ok_or("No workspace link.")?;
                         if latest.generation != generation {
-                            return Ok(latest);
+                            return Ok((latest, Some(memberships)));
                         }
                         let mut ws = store.load()?;
                         if latest.queue.items() != live.queue.items() {
                             live.apply(&mut ws)?;
                         }
                         store.commit_sync(&ws, &[], &[], &live.encode()?)?;
-                        Ok(live)
+                        Ok((live, Some(memberships)))
                     }
                 });
             Box::new(move |s| s.sync_finished(id, current, &generation, result))
@@ -703,7 +987,7 @@ impl State {
         id: String,
         was_active: bool,
         generation: &str,
-        result: Result<Link, String>,
+        result: Result<(Link, Option<shared::Memberships>), String>,
     ) {
         let active = id == self.workspace_id();
         let status = self.team.schedule.entry(id.clone()).or_default();
@@ -719,7 +1003,11 @@ impl State {
             status.next = None;
             return;
         }
-        let outcome = result.and_then(|link| {
+        let outcome = result.and_then(|(link, memberships)| {
+            if let Some(memberships) = memberships {
+                let key = link.account();
+                self.apply_memberships(&key, &memberships, true);
+            }
             if link.generation == generation {
                 if let Some(current) = self.team.links.get_mut(&id) {
                     current.last_sync = link.last_sync;
@@ -864,6 +1152,804 @@ impl State {
         self.team.links.insert(id, link);
         self.write_snapshot(None);
         Ok(())
+    }
+
+    fn poll_account(&mut self, account_key: String) {
+        let Some(account) = self.team.accounts.get(&account_key).cloned() else {
+            return;
+        };
+        let cached = self.team.keys.get(&account_key).cloned();
+        self.team.account_jobs.insert(account_key.clone());
+        self.team.account_poll.insert(
+            account_key.clone(),
+            Instant::now() + Duration::from_secs(20),
+        );
+        self.team.spawn(move || {
+            let result = cached
+                .map_or_else(|| vault::get(&account_key), Ok)
+                .and_then(|token| {
+                    let client = Client::new(&account.origin, &token, Some(&account.instance_id))
+                        .map_err(|e| e.to_string())?;
+                    client.memberships().map_err(|e| e.to_string())
+                });
+            Box::new(move |s| s.account_poll_finished(&account_key, result))
+        });
+    }
+
+    fn account_poll_finished(
+        &mut self,
+        account_key: &str,
+        result: Result<shared::Memberships, String>,
+    ) {
+        self.team.account_jobs.remove(account_key);
+        if let Ok(memberships) = result {
+            self.apply_memberships(account_key, &memberships, true);
+        }
+    }
+
+    fn apply_memberships(
+        &mut self,
+        account_key: &str,
+        memberships: &shared::Memberships,
+        notify_new: bool,
+    ) {
+        let old_ids: BTreeSet<String> = self
+            .team
+            .available
+            .get(account_key)
+            .map(|list| list.iter().map(|a| a.id.clone()).collect())
+            .unwrap_or_default();
+        let linked_ids: BTreeSet<String> = self
+            .team
+            .links
+            .values()
+            .filter(|link| link.account() == account_key)
+            .map(|link| link.workspace_id.clone())
+            .collect();
+        let account_snapshot = self.team.accounts.get(account_key).cloned();
+        let announced: BTreeSet<String> = account_snapshot
+            .as_ref()
+            .map(|account| account.announced.iter().cloned().collect())
+            .unwrap_or_default();
+        let is_server_admin = account_snapshot
+            .as_ref()
+            .is_some_and(|account| account.is_server_admin);
+        let fresh: Vec<String> = if notify_new && !is_server_admin {
+            memberships
+                .workspaces
+                .iter()
+                .filter(|a| {
+                    !old_ids.contains(&a.id)
+                        && !linked_ids.contains(&a.id)
+                        && !announced.contains(&a.id)
+                })
+                .map(|a| a.name.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        self.team
+            .available
+            .insert(account_key.to_owned(), memberships.workspaces.clone());
+        let mut changed_account = false;
+        let visible: BTreeSet<&str> = memberships
+            .workspaces
+            .iter()
+            .map(|assignment| assignment.id.as_str())
+            .collect();
+        if let Some(account) = self.team.accounts.get_mut(account_key) {
+            if !memberships.member_name.is_empty() && account.member_name != memberships.member_name
+            {
+                account.member_name.clone_from(&memberships.member_name);
+                changed_account = true;
+            }
+            if !memberships.member_email.is_empty()
+                && account.member_email != memberships.member_email
+            {
+                account.member_email.clone_from(&memberships.member_email);
+                changed_account = true;
+            }
+            if account.is_server_admin != memberships.is_server_admin {
+                account.is_server_admin = memberships.is_server_admin;
+                changed_account = true;
+            }
+            if account.must_change_password != memberships.must_change_password {
+                account.must_change_password = memberships.must_change_password;
+                changed_account = true;
+            }
+            let before = account.announced.len();
+            account.announced.retain(|id| visible.contains(id.as_str()));
+            if account.announced.len() != before {
+                changed_account = true;
+            }
+            for assignment in &memberships.workspaces {
+                if !account.announced.contains(&assignment.id) {
+                    account.announced.push(assignment.id.clone());
+                    changed_account = true;
+                }
+            }
+        }
+        if changed_account {
+            self.persist_accounts();
+        }
+        if !fresh.is_empty() {
+            self.notify(&format!(
+                "New shared collection available: {}",
+                fresh.join(", ")
+            ));
+        }
+    }
+
+    pub(crate) fn open_workspace_row(&mut self, row: &str) {
+        if let Some(rest) = row.strip_prefix("remote|") {
+            if let Some((account_key, workspace_id)) = rest.split_once('|') {
+                self.open_remote_collection(account_key, workspace_id);
+            }
+        } else {
+            self.switch_workspace(row);
+        }
+    }
+
+    pub(crate) fn open_remote_collection(&mut self, account_key: &str, workspace_id: &str) {
+        if self.team.busy {
+            return self.notify("Another server task is running.");
+        }
+        let Some(account) = self.team.accounts.get(account_key).cloned() else {
+            return self.notify("The server account is no longer connected.");
+        };
+        let Some(assignment) = self
+            .team
+            .available
+            .get(account_key)
+            .and_then(|list| list.iter().find(|a| a.id == workspace_id))
+            .cloned()
+        else {
+            return self.notify("The collection is no longer available.");
+        };
+        let cached = self.team.keys.get(account_key).cloned();
+        let key = account_key.to_owned();
+        let workspace_id = workspace_id.to_owned();
+        let attempt = self.team.attempt;
+        self.team.busy = true;
+        self.team.spawn(move || {
+            let result = cached
+                .map_or_else(|| vault::get(&key), Ok)
+                .and_then(|token| account.open_assignment(&token, &assignment, None));
+            Box::new(move |s| {
+                s.team.busy = false;
+                if s.team.attempt != attempt {
+                    return;
+                }
+                match result {
+                    Ok((info, link)) => {
+                        if let Some(list) = s.team.available.get_mut(&key) {
+                            list.retain(|a| a.id != workspace_id);
+                        }
+                        s.team.opened(&info.id, Some(link));
+                        if !s.workspaces.iter().any(|w| w.id == info.id) {
+                            s.workspaces.push(info.clone());
+                        }
+                        s.team.schedule.entry(info.id.clone()).or_default().next = None;
+                        s.switch_workspace(&info.id);
+                        s.notify("Opened shared collection.");
+                    }
+                    Err(e) => s.notify(&e),
+                }
+            })
+        });
+    }
+
+    fn persist_accounts(&mut self) {
+        let generation = backend::next_accounts_generation();
+        let accounts: Vec<_> = self.team.accounts.values().cloned().collect();
+        self.team.spawn(move || {
+            let result = ServerAccount::save_accounts_versioned(generation, &accounts);
+            Box::new(move |s| {
+                if let Err(error) = result {
+                    s.notify(&error);
+                }
+            })
+        });
+    }
+
+    pub(crate) fn account_rows(&self) -> Vec<(String, String, String, String)> {
+        self.team
+            .accounts
+            .values()
+            .map(|account| {
+                (
+                    account.account_key(),
+                    account.server_name.clone(),
+                    account.origin.clone(),
+                    account.member_email.clone(),
+                )
+            })
+            .collect()
+    }
+
+    pub(crate) fn open_password_dialog(&mut self, account_key: &str) {
+        if !self.team.accounts.contains_key(account_key) {
+            return;
+        }
+        self.show(Dialog::TeamPassword);
+        self.team.password_account = Some(account_key.to_owned());
+        self.detail.clear();
+        self.team.connect_password.clear();
+        self.team.connect_password_confirm.clear();
+        self.team.otp_input.clear();
+    }
+
+    pub(crate) fn change_server_password(&mut self) {
+        let accounts = self.account_rows();
+        match accounts.len() {
+            0 => self.notify("Connect a server first."),
+            1 => self.open_password_dialog(&accounts[0].0),
+            _ => {
+                self.settings();
+                self.settings_page = crate::settings::Page::Account;
+                self.refresh_all_account_keys();
+            }
+        }
+    }
+
+    pub(crate) fn open_create_collection_dialog(&mut self, account_key: Option<String>) {
+        if self.team.accounts.is_empty() {
+            return self.notify("Connect a server first.");
+        }
+        self.show(Dialog::TeamCreateCollection);
+        let key = account_key
+            .filter(|key| self.team.accounts.contains_key(key))
+            .or_else(|| self.team.accounts.keys().next().cloned());
+        self.team.create_account = key;
+        self.team.create_default_role = Role::Viewer;
+        self.input.clear();
+    }
+
+    pub(crate) fn open_access_dialog(
+        &mut self,
+        account_key: &str,
+        workspace_id: &str,
+        workspace_name: &str,
+    ) {
+        let is_admin = self
+            .team
+            .links
+            .values()
+            .find(|link| link.account() == account_key && link.workspace_id == workspace_id)
+            .map(|link| link.is_admin)
+            .or_else(|| {
+                self.team
+                    .available
+                    .get(account_key)
+                    .and_then(|list| list.iter().find(|a| a.id == workspace_id))
+                    .map(|a| a.is_admin)
+            })
+            .unwrap_or(false);
+        if !is_admin {
+            return self.notify("Only the collection owner or server admin can manage access.");
+        }
+        self.show(Dialog::TeamAccess);
+        self.team.access_target = Some((
+            account_key.to_owned(),
+            workspace_id.to_owned(),
+            workspace_name.to_owned(),
+        ));
+        self.team.access_state = None;
+        self.team.invite_email.clear();
+        self.team.invite_role = None;
+        self.refresh_access();
+    }
+
+    pub(crate) fn open_access_for_active(&mut self) {
+        let Some(link) = self.link().cloned() else {
+            return self.notify("Open a shared collection first.");
+        };
+        if !link.is_admin {
+            return self.notify("Only the collection owner or server admin can manage access.");
+        }
+        self.open_access_dialog(&link.account(), &link.workspace_id, &link.name);
+    }
+
+    fn refresh_access(&mut self) {
+        let Some((account_key, workspace_id, _)) = self.team.access_target.clone() else {
+            return;
+        };
+        let Some(account) = self.team.accounts.get(&account_key).cloned() else {
+            return self.notify("The server account is no longer connected.");
+        };
+        let cached = self.team.keys.get(&account_key).cloned();
+        let attempt = self.team.attempt;
+        self.team.busy = true;
+        self.team.spawn(move || {
+            let result = cached
+                .map_or_else(|| vault::get(&account_key), Ok)
+                .and_then(|token| account.workspace_access(&token, &workspace_id));
+            Box::new(move |s| {
+                s.team.busy = false;
+                if s.team.attempt != attempt || s.dialog != Dialog::TeamAccess {
+                    return;
+                }
+                match result {
+                    Ok(access) => s.team.access_state = Some(access),
+                    Err(e) => s.notify(&e),
+                }
+            })
+        });
+    }
+
+    fn access_job(
+        &mut self,
+        job: impl FnOnce(&ServerAccount, &str) -> Result<(), String> + Send + 'static,
+        apply: impl FnOnce(&mut State) + Send + 'static,
+    ) {
+        if self.team.busy {
+            return;
+        }
+        let Some((account_key, _, _)) = self.team.access_target.clone() else {
+            return;
+        };
+        let Some(account) = self.team.accounts.get(&account_key).cloned() else {
+            return self.notify("The server account is no longer connected.");
+        };
+        let cached = self.team.keys.get(&account_key).cloned();
+        let attempt = self.team.attempt;
+        self.team.busy = true;
+        self.team.spawn(move || {
+            let result = cached
+                .map_or_else(|| vault::get(&account_key), Ok)
+                .and_then(|token| job(&account, &token));
+            Box::new(move |s| {
+                s.team.busy = false;
+                if s.team.attempt != attempt || s.dialog != Dialog::TeamAccess {
+                    return;
+                }
+                match result {
+                    Ok(()) => apply(s),
+                    Err(e) => s.notify(&e),
+                }
+            })
+        });
+    }
+
+    pub(crate) fn update_access_default_role(&mut self, role: Role) {
+        let Some((_, workspace_id, _)) = self.team.access_target.clone() else {
+            return;
+        };
+        let workspace_id_job = workspace_id.clone();
+        self.access_job(
+            move |account, token| {
+                account
+                    .update_default_role(token, &workspace_id_job, role)
+                    .map(drop)
+            },
+            move |s| {
+                if let Some(state) = &mut s.team.access_state {
+                    state.default_role = role;
+                }
+                let target = s.team.access_target.as_ref().map(|t| t.0.clone());
+                if let Some(account_key) = target {
+                    for link in s.team.links.values_mut() {
+                        if link.account() == account_key && link.workspace_id == workspace_id {
+                            link.default_role = role;
+                            link.changed();
+                        }
+                    }
+                    if let Some(list) = s.team.available.get_mut(&account_key) {
+                        for assignment in list {
+                            if assignment.id == workspace_id {
+                                assignment.default_role = role;
+                            }
+                        }
+                    }
+                }
+                s.notify("Default access updated.");
+            },
+        );
+    }
+
+    pub(crate) fn invite_access_member(&mut self) {
+        let Some((_, workspace_id, _)) = self.team.access_target.clone() else {
+            return;
+        };
+        let email = self.team.invite_email.trim().to_owned();
+        if email.is_empty() {
+            return self.notify("Enter the colleague's email address.");
+        }
+        let role = self.team.invite_role;
+        self.access_job(
+            move |account, token| {
+                account
+                    .invite_member(token, &workspace_id, &email, role)
+                    .map(drop)
+            },
+            move |s| {
+                s.team.invite_email.clear();
+                s.team.invite_role = None;
+                s.notify("Invited member.");
+                s.refresh_access();
+            },
+        );
+    }
+
+    pub(crate) fn set_access_member_role(&mut self, member_id: String, role: Option<Role>) {
+        let Some((_, workspace_id, _)) = self.team.access_target.clone() else {
+            return;
+        };
+        let member_id_job = member_id.clone();
+        self.access_job(
+            move |account, token| {
+                account
+                    .update_member_role(token, &workspace_id, &member_id_job, role)
+                    .map(drop)
+            },
+            move |s| {
+                let default_role = s
+                    .team
+                    .access_state
+                    .as_ref()
+                    .map(|state| state.default_role)
+                    .unwrap_or(Role::Viewer);
+                if let Some(state) = &mut s.team.access_state
+                    && let Some(member) =
+                        state.members.iter_mut().find(|m| m.member_id == member_id)
+                {
+                    member.role_override = role;
+                    member.effective_role = role.unwrap_or(default_role);
+                }
+                s.notify("Access updated.");
+            },
+        );
+    }
+
+    pub(crate) fn remove_access_member(&mut self, member_id: String) {
+        let Some((_, workspace_id, _)) = self.team.access_target.clone() else {
+            return;
+        };
+        let member_id_job = member_id.clone();
+        self.access_job(
+            move |account, token| account.remove_member(token, &workspace_id, &member_id_job),
+            move |s| {
+                if let Some(state) = &mut s.team.access_state {
+                    state.members.retain(|m| m.member_id != member_id);
+                }
+                s.notify("Removed member access.");
+            },
+        );
+    }
+
+    pub(crate) fn confirm_password_change(&mut self) {
+        if self.team.busy {
+            return;
+        }
+        let Some(account_key) = self.team.password_account.clone() else {
+            return;
+        };
+        let Some(account) = self.team.accounts.get(&account_key).cloned() else {
+            return self.notify("The server account is no longer connected.");
+        };
+        let current = self.detail.clone();
+        let new = self.team.connect_password.clone();
+        let confirm = self.team.connect_password_confirm.clone();
+        let otp = self.team.otp_input.trim().to_owned();
+        if current.is_empty() {
+            return self.notify("Enter your current password.");
+        }
+        if !(8..=256).contains(&new.len()) {
+            return self.notify("New password must be between 8 and 256 characters.");
+        }
+        if new != confirm {
+            return self.notify("New passwords do not match.");
+        }
+        self.detail.clear();
+        self.team.connect_password.clear();
+        self.team.connect_password_confirm.clear();
+        let cached = self.team.keys.get(&account_key).cloned();
+        let attempt = self.team.attempt;
+        self.team.busy = true;
+        self.team.spawn(move || {
+            let result = cached
+                .map_or_else(|| vault::get(&account_key), Ok)
+                .map_err(backend::AuthError::message)
+                .and_then(|token| {
+                    account.change_password(
+                        &token,
+                        &current,
+                        &new,
+                        (!otp.is_empty()).then_some(otp.as_str()),
+                    )
+                });
+            Box::new(move |s| {
+                s.team.busy = false;
+                if s.team.attempt != attempt || s.dialog != Dialog::TeamPassword {
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        s.dismiss();
+                        s.notify("Password changed.");
+                    }
+                    Err(error) => {
+                        if matches!(
+                            error.code,
+                            Some("two_factor_required" | "invalid_two_factor")
+                        ) {
+                            s.detail = current.clone();
+                            s.team.connect_password = new.clone();
+                            s.team.connect_password_confirm = confirm.clone();
+                        }
+                        s.notify(&error.message);
+                    }
+                }
+            })
+        });
+    }
+
+    pub(crate) fn confirm_create_collection(&mut self) {
+        if self.team.busy {
+            return;
+        }
+        let Some(account_key) = self.team.create_account.clone() else {
+            return self.notify("Choose a connected server.");
+        };
+        let Some(account) = self.team.accounts.get(&account_key).cloned() else {
+            return self.notify("The server account is no longer connected.");
+        };
+        let name = self.input.trim().to_owned();
+        if name.is_empty() || name.chars().count() > 128 || name.chars().any(char::is_control) {
+            return self.notify("Use a collection name with 1 to 128 characters.");
+        }
+        let role = self.team.create_default_role;
+        let cached = self.team.keys.get(&account_key).cloned();
+        let attempt = self.team.attempt;
+        self.input.clear();
+        self.team.busy = true;
+        self.team.spawn(move || {
+            let result = cached
+                .map_or_else(|| vault::get(&account_key), Ok)
+                .and_then(|token| account.create_collection(&token, &name, role));
+            Box::new(move |s| {
+                s.team.busy = false;
+                if s.team.attempt != attempt {
+                    return;
+                }
+                match result {
+                    Ok((info, link, assignment)) => {
+                        if let Some(list) = s.team.available.get_mut(&account_key) {
+                            list.retain(|a| a.id != assignment.id);
+                        }
+                        s.team.opened(&info.id, Some(link));
+                        if !s.workspaces.iter().any(|w| w.id == info.id) {
+                            s.workspaces.push(info.clone());
+                        }
+                        s.team.schedule.entry(info.id.clone()).or_default().next = None;
+                        s.dismiss();
+                        s.switch_workspace(&info.id);
+                        s.notify("Created shared collection.");
+                    }
+                    Err(e) => s.notify(&e),
+                }
+            })
+        });
+    }
+
+    pub(crate) fn account_keys_list(&self, account_key: &str) -> Vec<shared::AccountKey> {
+        self.team
+            .account_keys
+            .get(account_key)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn refresh_all_account_keys(&mut self) {
+        let keys: Vec<_> = self.team.accounts.keys().cloned().collect();
+        for key in keys {
+            self.refresh_account_keys(&key);
+        }
+    }
+
+    pub(crate) fn refresh_account_keys(&mut self, account_key: &str) {
+        if self.team.key_jobs.contains(account_key) {
+            return;
+        }
+        let Some(account) = self.team.accounts.get(account_key).cloned() else {
+            return;
+        };
+        let cached = self.team.keys.get(account_key).cloned();
+        let key = account_key.to_owned();
+        self.team.key_jobs.insert(key.clone());
+        self.team.spawn(move || {
+            let result = cached
+                .map_or_else(|| vault::get(&key), Ok)
+                .and_then(|token| {
+                    account
+                        .list_keys(&token)
+                        .map(|keys| (keys, token))
+                        .map_err(|e| e.to_string())
+                });
+            Box::new(move |s| {
+                s.team.key_jobs.remove(&key);
+                match result {
+                    Ok((keys, token)) => {
+                        s.team.keys.entry(key.clone()).or_insert(token);
+                        s.team.account_keys.insert(key, keys);
+                    }
+                    Err(error) => {
+                        if s.settings_page == crate::settings::Page::Account {
+                            s.notify(&error);
+                        }
+                    }
+                }
+            })
+        });
+    }
+
+    pub(crate) fn open_create_key_dialog(&mut self, account_key: &str) {
+        if !self.team.accounts.contains_key(account_key) {
+            return;
+        }
+        self.show(Dialog::TeamCreateKey);
+        self.team.create_key_account = Some(account_key.to_owned());
+        self.team.create_key_label.clear();
+        self.team.create_key_days.clear();
+        self.team.created_key = None;
+    }
+
+    pub(crate) fn confirm_create_key(&mut self) {
+        if self.team.busy {
+            return;
+        }
+        let Some(account_key) = self.team.create_key_account.clone() else {
+            return;
+        };
+        let Some(account) = self.team.accounts.get(&account_key).cloned() else {
+            return self.notify("The server account is no longer connected.");
+        };
+        let label = {
+            let trimmed = self.team.create_key_label.trim().to_owned();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        };
+        if label
+            .as_ref()
+            .is_some_and(|label| label.chars().count() > 128 || label.chars().any(char::is_control))
+        {
+            return self.notify("Use a label with 1 to 128 characters.");
+        }
+        let days_text = self.team.create_key_days.trim().to_owned();
+        let days = if days_text.is_empty() {
+            None
+        } else {
+            match days_text.parse::<i64>() {
+                Ok(days) if (1..=365).contains(&days) => Some(days),
+                _ => {
+                    return self.notify("Choose 1 to 365 days, or leave empty for no expiry.");
+                }
+            }
+        };
+        let cached = self.team.keys.get(&account_key).cloned();
+        let attempt = self.team.attempt;
+        self.team.busy = true;
+        self.team.spawn(move || {
+            let result = cached
+                .map_or_else(|| vault::get(&account_key), Ok)
+                .and_then(|token| account.create_key(&token, label.as_deref(), days));
+            Box::new(move |s| {
+                s.team.busy = false;
+                if s.team.attempt != attempt || s.dialog != Dialog::TeamCreateKey {
+                    return;
+                }
+                match result {
+                    Ok(created) => {
+                        let entry = shared::AccountKey {
+                            id: created.id.clone(),
+                            label: created.label.clone(),
+                            created_at: created.created_at,
+                            expires_at: created.expires_at,
+                            last_used_at: None,
+                            revoked: false,
+                            kind: "api_key".into(),
+                            current: false,
+                        };
+                        let list = s.team.account_keys.entry(account_key.clone()).or_default();
+                        list.retain(|key| key.id != entry.id);
+                        list.insert(0, entry);
+                        s.team.created_key = Some(created);
+                    }
+                    Err(error) => s.notify(&error),
+                }
+            })
+        });
+    }
+
+    pub(crate) fn revoke_account_key(&mut self, account_key: &str, id: &str) {
+        let Some(account) = self.team.accounts.get(account_key).cloned() else {
+            return self.notify("The server account is no longer connected.");
+        };
+        let cached = self.team.keys.get(account_key).cloned();
+        let account_key = account_key.to_owned();
+        let id = id.to_owned();
+        let job_key = format!("revoke:{account_key}:{id}");
+        if self.team.key_jobs.contains(&job_key) {
+            return;
+        }
+        self.team.key_jobs.insert(job_key.clone());
+        self.team.spawn(move || {
+            let result = cached
+                .map_or_else(|| vault::get(&account_key), Ok)
+                .and_then(|token| account.revoke_key(&token, &id));
+            Box::new(move |s| {
+                s.team.key_jobs.remove(&job_key);
+                match result {
+                    Ok(()) => {
+                        if let Some(list) = s.team.account_keys.get_mut(&account_key) {
+                            for key in list {
+                                if key.id == id {
+                                    key.revoked = true;
+                                }
+                            }
+                        }
+                        s.notify("API key revoked.");
+                    }
+                    Err(error) => s.notify(&error),
+                }
+            })
+        });
+    }
+
+    pub(crate) fn refresh_account(&mut self, account_key: &str) {
+        if self.team.busy {
+            return;
+        }
+        if !self.team.accounts.contains_key(account_key) {
+            return;
+        }
+        self.team.account_poll.remove(account_key);
+        self.poll_account(account_key.to_owned());
+    }
+
+    pub(crate) fn sign_out_account(&mut self, account_key: &str) {
+        if self.team.busy {
+            return self.notify("Another server task is running.");
+        }
+        let Some(account) = self.team.accounts.get(account_key).cloned() else {
+            return;
+        };
+        let ids: Vec<_> = self
+            .team
+            .links
+            .iter()
+            .filter(|(_, l)| l.account() == account_key)
+            .map(|(id, _)| id.clone())
+            .collect();
+        if ids
+            .iter()
+            .any(|id| self.team.schedule.get(id).is_some_and(|s| s.running))
+        {
+            return self.notify("Sync in progress. Try again in a moment.");
+        }
+        let token = self.team.keys.get(account_key).cloned();
+        let job = PendingDisconnect {
+            ids,
+            account: account_key.to_owned(),
+            forget_key: true,
+            reopen_connections: true,
+            sign_out: true,
+            origin: account.origin,
+            instance_id: account.instance_id,
+            token,
+            session: account.session,
+        };
+        if job.ids.iter().any(|id| id == self.workspace_id()) {
+            self.team.pending_disconnect = Some(job);
+            if !self.switch_workspace(storage::DEFAULT_WORKSPACE) {
+                self.team.pending_disconnect = None;
+            }
+            return;
+        }
+        self.execute_disconnect(job);
     }
 
     pub(super) fn fetch_team_history(&mut self, attempt: u64, before: Option<u64>) {

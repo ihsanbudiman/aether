@@ -47,7 +47,15 @@ pub fn panel(s: &State, overlays: &mut Vec<El>) -> Option<El> {
         Dialog::DeleteWorkspace => workspace_deletion(s),
         Dialog::Versions => s.version_panel(),
         Dialog::ChangeHistory => s.changes_panel(),
-        Dialog::AddWorkspace | Dialog::Connections | Dialog::TeamReview | Dialog::TeamTrust | Dialog::TeamDisconnect(_) => s.team_panel(),
+        Dialog::AddWorkspace
+        | Dialog::Connections
+        | Dialog::TeamReview
+        | Dialog::TeamTrust
+        | Dialog::TeamDisconnect(_)
+        | Dialog::TeamPassword
+        | Dialog::TeamCreateCollection
+        | Dialog::TeamAccess
+        | Dialog::TeamCreateKey => s.team_panel(),
         Dialog::OutdatedSave(deleted) => outdated_save(s, deleted),
         Dialog::Trash | Dialog::Purge => s.trash_panel(),
         Dialog::Recovery => {
@@ -674,7 +682,7 @@ fn unsaved(s: &State) -> El {
     frame(title, 480., content, Some(actions))
 }
 
-const COMMANDS: [(&str, &str, &str); 42] = [
+const COMMANDS: [(&str, &str, &str); 45] = [
     ("New request", "plus", key_hint!("T")),
     ("Save", "save", key_hint!("S")),
     ("Send or cancel", "arrow", key_hint!("Enter")),
@@ -694,6 +702,9 @@ const COMMANDS: [(&str, &str, &str); 42] = [
     ("New workspace", "plus", ""),
     ("Connect server", "plus", ""),
     ("Connections", "collection", ""),
+    ("New shared collection", "collection", ""),
+    ("Collection access", "collection", ""),
+    ("Change server password", "lock", ""),
     ("Change history", "history", ""),
     ("Settings", "settings", ""),
     ("Recover drafts", "history", ""),

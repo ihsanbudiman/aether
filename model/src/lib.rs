@@ -2,6 +2,7 @@
 pub mod automation;
 pub mod csv;
 pub mod dataset;
+pub mod json_body;
 pub mod sharing;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -774,6 +775,12 @@ impl Request {
                 check(&p.name);
                 if !p.file {
                     check(&p.value);
+                }
+            }
+        } else if self.body_kind == Body::Json {
+            if self.body.contains("{{") {
+                for (_, part) in json_body::active_parts(&self.body) {
+                    check(part);
                 }
             }
         } else if !matches!(self.body_kind, Body::None | Body::Binary) {

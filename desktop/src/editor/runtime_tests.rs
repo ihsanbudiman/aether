@@ -14,6 +14,103 @@ fn runtime(s: State) -> rune::Runtime<State> {
 }
 
 #[test]
+fn comment_shortcut_edits_only_the_focused_json_body_and_undo_restores_it() {
+    let mut s = State::default();
+    s.new_tab();
+    s.tab_mut().section = BODY;
+    let original = "{\n  \"one\": 1,\n  \"two\": 2\n}";
+    s.tab_mut().request.body_kind = Body::Json;
+    s.tab_mut().request.body = original.into();
+    let mut rt = runtime(s);
+    rt.update(|s, _| s.sidebar_override = Some(true));
+    rt.set_viewport((760., 540.), 1.);
+    rt.frame(0.);
+    let [left, _, width, _] = rt.find_by_role("button", "Format JSON").unwrap().rect;
+    assert!(left + width <= 760.);
+    let command = |rt: &mut rune::Runtime<State>, key| {
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Command(key),
+            mods: rune::Mods::CMD,
+        });
+        rt.frame(0.);
+    };
+    rt.click("url");
+    command(&mut rt, '/');
+    assert!(!rt.state.tab().dirty);
+    rt.click("body-text");
+    command(&mut rt, 'a');
+    command(&mut rt, '/');
+    assert_eq!(
+        rt.state.tab().request.body,
+        "// {\n  // \"one\": 1,\n  // \"two\": 2\n// }"
+    );
+    assert!(rt.state.tab().dirty);
+    command(&mut rt, 'z');
+    assert_eq!(rt.state.tab().request.body, original);
+    rt.click("comment-json");
+    assert!(rt.state.tab().request.body.starts_with("// {"));
+    command(&mut rt, '/');
+    assert_eq!(rt.state.tab().request.body, original);
+    // Collapse the selection at the end, then move to the final property.
+    for key in [rune::Key::Right, rune::Key::Up] {
+        rt.key(rune::KeyEvent {
+            key,
+            mods: rune::Mods::NONE,
+        });
+    }
+    command(&mut rt, '/');
+    let draft = &rt.state.tab().request.body;
+    assert_eq!(draft, "{\n  \"one\": 1,\n  // \"two\": 2\n}");
+    let active = model::json_body::strip_comments(draft).unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&active).unwrap(),
+        serde_json::json!({"one": 1})
+    );
+    command(&mut rt, 'z');
+    assert_eq!(rt.state.tab().request.body, original);
+    rt.click("body-raw");
+    rt.click("body-text");
+    command(&mut rt, '/');
+    assert_eq!(rt.state.tab().request.body, original);
+}
+
+#[test]
+fn format_json_retains_disabled_members_and_highlights_only_active_references() {
+    let mut s = State::default();
+    s.new_tab();
+    s.tab_mut().section = BODY;
+    s.tab_mut().request.body_kind = Body::Json;
+    let draft = r#"{"url":"https://example.test",
+// "skip":"{{unused}}",
+"items":[1,/* keep */2,{}],"value":"{{active}}"}"#;
+    s.tab_mut().request.body = draft.into();
+    let mut rt = runtime(s);
+    assert_eq!(rt.state.missing(), ["active"]);
+    let spans = reference_highlights(model::json_body::active_parts(draft), &rt.state.missing());
+    assert_eq!(spans.len(), 1);
+    assert_eq!(
+        &draft[spans[0].start as usize..spans[0].end as usize],
+        "{{active}}"
+    );
+    rt.click("format-json");
+    let expected = r#"{
+  "url": "https://example.test",
+  // "skip":"{{unused}}",
+  "items": [
+    1,
+    /* keep */ 2,
+    {}
+  ],
+  "value": "{{active}}"
+}"#;
+    assert_eq!(rt.state.tab().request.body, expected);
+    rt.click("format-json");
+    assert_eq!(rt.state.tab().request.body, expected);
+    assert!(rt.state.tab().dirty);
+    assert!(rt.state.notice.is_empty());
+}
+
+#[test]
 fn collection_variables_apply_to_nested_requests_after_save() {
     let mut s = State::default();
     s.new_tab();

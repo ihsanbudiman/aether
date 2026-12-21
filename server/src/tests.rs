@@ -1,4 +1,5 @@
 use super::*;
+use crate::limits::{AccountBackstop, TrustedProxies};
 use axum::{body::to_bytes, extract::ConnectInfo};
 use sqlx::postgres::PgConnectOptions;
 use tower::ServiceExt;
@@ -6,6 +7,10 @@ use tower::ServiceExt;
 const INSTANCE: &str = "474ac806-16de-4b44-b42a-f04e3dec5a61";
 
 async fn app() -> Router {
+    app_with(TrustedProxies::default()).await
+}
+
+async fn app_with(trusted: TrustedProxies) -> Router {
     let pool = PgPoolOptions::new().connect_lazy_with(PgConnectOptions::new_without_pgpass());
     // Even if a test request reaches a query, no connection is possible.
     pool.close().await;
@@ -17,7 +22,10 @@ async fn app() -> Router {
             instance_id: INSTANCE.into(),
             name: "Example".into(),
             versions: vec![API_VERSION],
+            setup_required: false,
         })),
+        trusted,
+        AccountBackstop::new(),
     )
 }
 
@@ -168,5 +176,186 @@ fn public_url_accepts_https_and_loopback_http_without_paths() {
         "https://server.example#x",
     ] {
         assert!(origin(bad).is_none(), "{bad}");
+    }
+}
+
+#[tokio::test]
+async fn cookie_or_query_auth_cannot_open_new_desktop_account_or_workspace_routes() {
+    let app = app().await;
+    let workspace = "123e4567-e89b-12d3-a456-426614174001";
+    let member = "123e4567-e89b-12d3-a456-426614174002";
+    for (method, path) in [
+        (Method::GET, "/v1/workspaces"),
+        (Method::POST, "/v1/workspaces"),
+        (Method::PATCH, &format!("/v1/workspaces/{workspace}")),
+        (Method::GET, &format!("/v1/workspaces/{workspace}/members")),
+        (Method::POST, &format!("/v1/workspaces/{workspace}/members")),
+        (
+            Method::PATCH,
+            &format!("/v1/workspaces/{workspace}/members/{member}"),
+        ),
+        (
+            Method::DELETE,
+            &format!("/v1/workspaces/{workspace}/members/{member}"),
+        ),
+        (Method::POST, "/v1/auth/logout"),
+        (Method::POST, "/v1/account/password"),
+        (Method::GET, "/v1/account/keys"),
+        (Method::POST, "/v1/account/keys"),
+        (Method::DELETE, &format!("/v1/account/keys/{member}")),
+    ] {
+        let request = Request::builder()
+            .method(method)
+            .uri(format!("{path}?key=synthetic"))
+            .header(header::COOKIE, "aether_admin=synthetic")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"synthetic":true}"#))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+        assert_eq!(response.headers()[header::WWW_AUTHENTICATE], "Bearer");
+    }
+}
+
+#[tokio::test]
+async fn login_is_rate_limited_after_ten_failed_attempts_per_peer() {
+    let app = app().await;
+    for attempt in 0..=10 {
+        let request = Request::post("/v1/auth/login")
+            .extension(ConnectInfo(
+                "192.0.2.10:4000".parse::<SocketAddr>().unwrap(),
+            ))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"email":"missing@example.com","password":"wrong-password"}"#,
+            ))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        if attempt == 10 {
+            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(response.headers()[header::RETRY_AFTER], "60");
+        } else {
+            assert_ne!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        }
+    }
+}
+
+#[tokio::test]
+async fn auth_setup_and_login_validate_input_before_opening_a_transaction() {
+    let app = app().await;
+    for (path, body, expected) in [
+        (
+            "/v1/auth/setup",
+            r#"{"email":"not-an-email","password":"synthetic-password"}"#,
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/v1/auth/setup",
+            r#"{"email":"admin@example.com","password":"short"}"#,
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/v1/auth/setup",
+            r#"{"email":"admin@example.com","password":"synthetic-password","extra":true}"#,
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        ("/v1/auth/setup", "{", StatusCode::BAD_REQUEST),
+        (
+            "/v1/auth/login",
+            r#"{"email":"admin@example.com","password":"synthetic-password","extra":true}"#,
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        ("/v1/auth/login", "{", StatusCode::BAD_REQUEST),
+    ] {
+        let request = Request::post(path)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), expected, "{path} {body}");
+    }
+}
+
+#[tokio::test]
+async fn login_failures_from_other_peers_do_not_lock_one_email() {
+    let app = app().await;
+    for attempt in 0..=10 {
+        let request = Request::post("/v1/auth/login")
+            .extension(ConnectInfo(
+                format!("192.0.2.{}:4000", attempt + 1)
+                    .parse::<SocketAddr>()
+                    .unwrap(),
+            ))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"email":"  Missing@Example.com ","password":"wrong-password"}"#,
+            ))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_ne!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+}
+
+#[tokio::test]
+async fn trusted_proxy_forwarded_for_controls_client_ip_limits() {
+    let app = app_with(TrustedProxies::parse("10.0.0.0/8, 192.0.2.1").unwrap()).await;
+    let login = |peer: &str, forwarded: Option<&str>| {
+        let mut request = Request::post("/v1/auth/login")
+            .extension(ConnectInfo(peer.parse::<SocketAddr>().unwrap()))
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(forwarded) = forwarded {
+            request = request.header("x-forwarded-for", forwarded);
+        }
+        request
+            .body(Body::from(
+                r#"{"email":"missing@example.com","password":"wrong-password"}"#,
+            ))
+            .unwrap()
+    };
+    for attempt in 0..=10 {
+        let response = app
+            .clone()
+            .oneshot(login("10.0.0.1:4000", Some("198.51.100.7")))
+            .await
+            .unwrap();
+        if attempt == 10 {
+            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        } else {
+            assert_ne!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        }
+    }
+    // A spoofed leftmost entry does not change the rightmost untrusted client IP.
+    let response = app
+        .clone()
+        .oneshot(login(
+            "10.0.0.1:4000",
+            Some("203.0.113.9, 198.51.100.7, 10.0.0.2"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    // Another client behind the same trusted proxy gets its own budget.
+    let response = app
+        .clone()
+        .oneshot(login("10.0.0.1:4000", Some("198.51.100.8")))
+        .await
+        .unwrap();
+    assert_ne!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // An untrusted peer cannot rotate its bucket with X-Forwarded-For.
+    for attempt in 0..=10 {
+        let response = app
+            .clone()
+            .oneshot(login(
+                "192.0.2.50:4000",
+                Some(&format!("198.51.100.{}", attempt + 1)),
+            ))
+            .await
+            .unwrap();
+        if attempt == 10 {
+            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        } else {
+            assert_ne!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        }
     }
 }

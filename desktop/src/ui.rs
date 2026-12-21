@@ -295,51 +295,21 @@ pub fn divider() -> El {
 
 // Color spans refer to the original bytes, so selection and copying preserve whitespace.
 pub(crate) fn syntax(source: &str) -> Vec<ColorSpan> {
-    let bytes = source.as_bytes();
     let mut spans = Vec::new();
-    let mut pos = 0;
-    while pos < bytes.len() {
-        let start = pos;
-        let color = match bytes[pos] {
-            b'"' => {
-                pos += 1;
-                while pos < bytes.len() {
-                    let ch = bytes[pos];
-                    pos += 1;
-                    if ch == b'\\' {
-                        pos = (pos + 1).min(bytes.len());
-                    }
-                    if ch == b'"' {
-                        break;
-                    }
-                }
-                if source[pos..].trim_start().starts_with(':') {
-                    JSON_KEY
-                } else {
-                    JSON_STRING
-                }
-            }
-            b'-' | b'0'..=b'9' => {
-                while matches!(
-                    bytes.get(pos),
-                    Some(b'0'..=b'9' | b'-' | b'.' | b'+' | b'e' | b'E')
-                ) {
-                    pos += 1;
-                }
-                JSON_NUMBER
-            }
-            b't' | b'f' | b'n' => {
-                while matches!(bytes.get(pos), Some(b'a'..=b'z')) {
-                    pos += 1;
-                }
-                JSON_LITERAL
-            }
-            _ => {
-                pos += 1;
-                continue;
-            }
+    for token in model::json_body::tokens(source) {
+        let color = match token.text.as_bytes()[0] {
+            b'/' if token.is_comment() => MUT,
+            b'"' if source[token.end()..].trim_start().starts_with(':') => JSON_KEY,
+            b'"' => JSON_STRING,
+            b'-' | b'0'..=b'9' => JSON_NUMBER,
+            b't' | b'f' | b'n' => JSON_LITERAL,
+            _ => continue,
         };
-        spans.push(ColorSpan::new(start as u32, pos as u32, rgb(color)));
+        spans.push(ColorSpan::new(
+            token.start as u32,
+            token.end() as u32,
+            rgb(color),
+        ));
     }
     spans
 }

@@ -20,6 +20,13 @@ pub struct Fields {
 }
 
 impl Fields {
+    pub(crate) fn edit_mut(&mut self, tab: u64, key: &str) -> Option<&mut TextEdit> {
+        self.buffers
+            .get_mut()
+            .get_mut(&(tab, key.into()))
+            .map(|buffer| &mut buffer.edit)
+    }
+
     /// Call once after building the view. Dropping an unmounted TextEdit also
     /// wipes its secret buffer, including on modal dismissal or a tab switch.
     pub fn finish_frame(&self) {
@@ -31,10 +38,9 @@ impl Fields {
     /// An entire URL paste replaces the previous query (including disabled
     /// rows). Let Rune handle partial selections and ordinary text insertion.
     pub(crate) fn replace_selection(&mut self, tab: u64, key: &str, value: &str) -> bool {
-        let Some(buffer) = self.buffers.get_mut().get_mut(&(tab, key.to_owned())) else {
+        let Some(edit) = self.edit_mut(tab, key) else {
             return false;
         };
-        let edit = &mut buffer.edit;
         if edit.anchor.abs_diff(edit.focus) != edit.text.len() {
             return false;
         }
@@ -49,7 +55,7 @@ impl Fields {
         range: std::ops::Range<usize>,
         value: &str,
     ) -> Option<String> {
-        let edit = &mut self.buffers.get_mut().get_mut(&(tab, key.into()))?.edit;
+        let edit = self.edit_mut(tab, key)?;
         edit.text.get(range.clone())?;
         edit.set_selection(range.start, range.end);
         edit.insert(value);

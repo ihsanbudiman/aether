@@ -36,6 +36,7 @@ export function KeysPage({ state, csrf, now, onRefresh, onExpired }: Props) {
     const owner = state.members.find(m => m.id === key.member_id);
     return (
       key.id.toLowerCase().includes(search) ||
+      (key.label ?? "").toLowerCase().includes(search) ||
       (owner?.name.toLowerCase().includes(search) ?? false)
     );
   });
@@ -66,7 +67,8 @@ export function KeysPage({ state, csrf, now, onRefresh, onExpired }: Props) {
         <div>
           <h1>API keys</h1>
           <p className="page-subtitle">
-            Personal bearer keys used by Aether Desktop to sync assigned workspaces.
+            Users create and revoke their own API keys in Aether Desktop → Settings → Account.
+            Administrators can still inspect and revoke any API key or desktop session here.
           </p>
         </div>
         <button
@@ -80,7 +82,7 @@ export function KeysPage({ state, csrf, now, onRefresh, onExpired }: Props) {
         </button>
       </div>
 
-      <div className="toolbar">
+      <div className="toolbar toolbar-wrap">
         <label className="search-field">
           <Search size={15} aria-hidden />
           <input
@@ -121,7 +123,7 @@ export function KeysPage({ state, csrf, now, onRefresh, onExpired }: Props) {
               ? "Add an active member first before issuing an API key."
               : query || filter !== "all"
                 ? "Try clearing your search or status filter."
-                : "Issue a personal key so a teammate can connect Aether Desktop."}
+                : "Users normally create their own keys in Settings → Account. You can still issue one here for a teammate."}
           </p>
           {hasEligible && !query && filter === "all" && (
             <button type="button" className="btn btn-primary" onClick={() => setIssuing(true)}>
@@ -136,6 +138,7 @@ export function KeysPage({ state, csrf, now, onRefresh, onExpired }: Props) {
             <thead>
               <tr>
                 <th scope="col">Member</th>
+                <th scope="col">Type</th>
                 <th scope="col">Key ID</th>
                 <th scope="col">Status</th>
                 <th scope="col">Expires</th>
@@ -153,6 +156,11 @@ export function KeysPage({ state, csrf, now, onRefresh, onExpired }: Props) {
                   <tr key={key.id}>
                     <td data-label="Member">
                       <strong>{owner?.name ?? shortId(key.member_id)}</strong>
+                    </td>
+                    <td data-label="Type">
+                      <span className="pill">
+                        {key.kind === "session" ? "Desktop session" : "API key"}
+                      </span>
                     </td>
                     <td data-label="Key ID">
                       <span className="inline-mono">

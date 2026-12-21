@@ -104,18 +104,43 @@ body {
   background: var(--canvas);
   color: var(--ink);
   font: 14px/1.5 var(--font-sans);
+  font-weight: 400;
   -webkit-font-smoothing: antialiased;
   overflow-wrap: anywhere;
+}
+
+strong,
+b {
+  font-weight: 600;
 }
 
 h1,
 h2,
 h3,
+h4,
 p,
 ul,
 fieldset,
 form {
   margin: 0;
+}
+
+h1,
+h2,
+h3,
+h4 {
+  font-weight: 600;
+}
+
+h3 {
+  font-size: 15px;
+  line-height: 1.3;
+  letter-spacing: -0.015em;
+}
+
+h4 {
+  font-size: 14px;
+  line-height: 1.4;
 }
 
 fieldset {
@@ -154,6 +179,7 @@ code {
 /* Form controls */
 input,
 select,
+textarea,
 button {
   font: inherit;
   color: inherit;
@@ -161,13 +187,17 @@ button {
 }
 
 input[type="text"],
+input[type="email"],
 input[type="password"],
 input[type="search"],
 input[type="number"],
 input[type="date"],
-select {
+input[type="datetime-local"],
+input[type="url"],
+input[type="tel"],
+select,
+textarea {
   width: 100%;
-  height: 38px;
   padding: 0 12px;
   border-radius: var(--radius);
   border: 1px solid var(--outline);
@@ -176,19 +206,42 @@ select {
   transition: border-color 0.14s, background 0.14s;
 }
 
+input[type="text"],
+input[type="email"],
+input[type="password"],
+input[type="search"],
+input[type="number"],
+input[type="date"],
+input[type="datetime-local"],
+input[type="url"],
+input[type="tel"],
+select {
+  height: 38px;
+}
+
+textarea {
+  min-height: 120px;
+  padding: 9px 12px;
+  line-height: 1.5;
+  resize: vertical;
+}
+
 input:hover:not(:disabled),
-select:hover:not(:disabled) {
+select:hover:not(:disabled),
+textarea:hover:not(:disabled) {
   border-color: var(--dim);
 }
 
 input:focus,
-select:focus {
+select:focus,
+textarea:focus {
   border-color: var(--focus);
   outline: none;
 }
 
 input:disabled,
-select:disabled {
+select:disabled,
+textarea:disabled {
   opacity: 0.55;
   cursor: not-allowed;
 }
@@ -224,7 +277,7 @@ select:disabled {
 .btn-sm {
   height: 32px;
   padding: 0 10px;
-  font-size: 13px;
+  font-size: 12.5px;
   border-radius: var(--radius-sm);
 }
 
@@ -292,6 +345,7 @@ select:disabled {
   background: none;
   color: var(--body);
   font-size: 13px;
+  font-weight: 500;
   cursor: pointer;
 }
 
@@ -323,6 +377,8 @@ select:disabled {
 /* Segmented control */
 .segmented {
   display: inline-flex;
+  flex-wrap: nowrap;
+  max-width: 100%;
   padding: 3px;
   border-radius: var(--radius);
   border: 1px solid var(--rule);
@@ -333,6 +389,7 @@ select:disabled {
 .seg-btn {
   display: inline-flex;
   align-items: center;
+  flex: 0 0 auto;
   gap: 5px;
   height: 28px;
   padding: 0 10px;
@@ -389,6 +446,21 @@ select:disabled {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 14px;
+}
+
+.inline-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 13.5px;
+  color: var(--body);
+  cursor: pointer;
+}
+
+.inline-check input {
+  flex: none;
+  margin: 3px 0 0;
+  accent-color: var(--primary);
 }
 
 .hint,
@@ -488,7 +560,7 @@ select:disabled {
 }
 
 .password-wrap input {
-  padding-right: 40px;
+  padding-right: 44px;
 }
 
 .password-toggle {
@@ -497,6 +569,7 @@ select:disabled {
   top: 4px;
   width: 30px;
   height: 30px;
+  padding: 0;
   border: 0;
   border-radius: var(--radius-sm);
   background: transparent;
@@ -620,6 +693,7 @@ select:disabled {
   display: flex;
   flex-direction: column;
   gap: 10px;
+  min-width: 0;
 }
 
 .sidebar-user {
@@ -627,6 +701,7 @@ select:disabled {
   align-items: center;
   gap: 10px;
   padding: 0 6px;
+  min-width: 0;
 }
 
 .user-avatar {
@@ -658,6 +733,7 @@ select:disabled {
 .sidebar-footer-actions {
   display: flex;
   gap: 4px;
+  flex: none;
 }
 
 .sidebar-footer-actions .btn {
@@ -694,6 +770,10 @@ select:disabled {
   display: flex;
   flex-direction: column;
   gap: 20px;
+}
+
+.page > .banner {
+  margin-bottom: 0;
 }
 
 .page-narrow {
@@ -758,6 +838,11 @@ select:disabled {
 
 .toolbar-wrap {
   flex-wrap: wrap;
+}
+
+.toolbar .segmented {
+  flex: none;
+  flex-wrap: nowrap;
 }
 
 .search-field {
@@ -853,12 +938,14 @@ select:disabled {
   border: 1px solid var(--rule);
   background: var(--editor);
   font-size: 12.5px;
+  font-weight: 500;
   color: var(--ink);
 }
 
 .pill-meta {
   color: var(--dim);
   font-size: 11.5px;
+  font-weight: 400;
 }
 
 .pill-accent {
@@ -873,7 +960,7 @@ select:disabled {
   gap: 6px;
   padding: 2px 8px;
   border-radius: 999px;
-  font-size: 12px;
+  font-size: 12.5px;
   font-weight: 500;
 }
 
@@ -899,6 +986,8 @@ select:disabled {
 
 /* Tables (Keys & Activity) */
 .table-wrap {
+  max-width: 100%;
+  min-width: 0;
   border: 1px solid var(--rule);
   border-radius: var(--radius);
   background: var(--surface);
@@ -907,6 +996,7 @@ select:disabled {
 
 .data-table {
   width: 100%;
+  min-width: 680px;
   border-collapse: collapse;
   font-variant-numeric: tabular-nums;
 }
@@ -916,13 +1006,47 @@ select:disabled {
   padding: 12px 16px;
   text-align: left;
   border-bottom: 1px solid var(--rule);
+  white-space: nowrap;
 }
 
 .data-table th {
-  font-size: 12px;
+  font-size: 12.5px;
   font-weight: 500;
   color: var(--dim);
   background: var(--editor);
+}
+
+.data-table td {
+  font-size: 13.5px;
+}
+
+.data-table strong {
+  font-weight: 500;
+  color: var(--ink);
+}
+
+.data-table code {
+  color: var(--dim);
+}
+
+.data-table .muted-text {
+  font-size: inherit;
+}
+
+.data-table td[data-label="Event"],
+.data-table td[data-label="Target"] {
+  min-width: 180px;
+  max-width: 320px;
+  white-space: normal;
+  overflow-wrap: break-word;
+}
+
+.data-table td[data-label="Member"],
+.data-table td[data-label="Actor"] {
+  min-width: 200px;
+  max-width: 300px;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .data-table tbody tr:last-child td {
@@ -940,7 +1064,7 @@ select:disabled {
 
 .mono-cell {
   font-family: var(--font-mono);
-  font-size: 12.5px;
+  font-size: 13.5px;
   white-space: nowrap;
   color: var(--body);
 }
@@ -1187,6 +1311,12 @@ select:disabled {
   min-width: 0;
 }
 
+.access-row .segmented {
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  max-width: 100%;
+}
+
 /* Key presets */
 .preset-row {
   display: flex;
@@ -1271,10 +1401,13 @@ select:disabled {
     flex-direction: row;
     overflow-x: auto;
     gap: 4px;
+    max-width: 100%;
+    min-width: 0;
   }
 
   .nav-item {
     width: auto;
+    flex: 0 0 auto;
     white-space: nowrap;
   }
 
@@ -1283,6 +1416,11 @@ select:disabled {
     align-items: center;
     justify-content: space-between;
     padding-top: 10px;
+    min-width: 0;
+  }
+
+  .sidebar-user {
+    flex: 1 1 auto;
   }
 
   .main-area {
@@ -1312,6 +1450,10 @@ select:disabled {
 
   .entity-actions {
     justify-content: flex-start;
+  }
+
+  .seg-btn {
+    padding: 0 8px;
   }
 }
 

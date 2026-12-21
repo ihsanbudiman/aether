@@ -2,7 +2,7 @@
 
 ## Current build
 
-The [current checklist](postman-current.csv) preserves the 508 original checks and adds **Current assessment** and **Current evidence**. Use those last two columns for the new build. The current assessment counts 183 working, 140 partial, and 185 missing checks. These are overlapping requirements drawn from the Postman desktop and platform documentation. Most verdicts come from inspecting source. A working row applies only to its named behavior.
+The [current checklist](postman-current.csv) preserves the 508 original checks and adds **Current assessment** and **Current evidence**. Use those last two columns for the new build. The current assessment counts 186 working, 145 partial, and 177 missing checks. These are overlapping requirements drawn from the Postman desktop and platform documentation. Most verdicts come from inspecting source. A working row applies only to its named behavior.
 
 See the [implementation and verification record](implementation.md) for the shipped scope of each roadmap item. The client now includes native protocol sessions, transfer and networking improvements, scripts and collection runs. Hosted products remain outside this local build.
 

@@ -1626,10 +1626,14 @@ fn body_view(s: &State, r: &transport::Response, available: f32, overlays: &mut 
     let prefs = &s.ws.preferences;
     let text = crate::settings::editor_style(prefs);
     let mut payload = rune::text(page_text.as_ref())
+        .key("response-text")
         .font(text)
         .color(rgb(SOFT))
         .color_spans_shared(syntax(&page_text).into())
-        .selectable(true);
+        .selectable(true)
+        .caret_browsing(true)
+        .focus_on_press()
+        .caret(rgb(PRIMARY), rgb(SELECTION));
     if let (Some(search), Some(index)) = (search, current) {
         let offset = search.hits[index].offset;
         let end = (offset + search.query.len()).min(page_text.len());
@@ -2141,6 +2145,104 @@ mod tests {
             rect("active-match"),
             rect(&viewport)
         );
+    }
+
+    #[test]
+    fn response_click_places_a_read_only_caret_and_copies_only_the_selection() {
+        use rune::{Key, KeyEvent, Mods};
+
+        let command = |c| KeyEvent {
+            key: Key::Command(c),
+            mods: Mods::CMD,
+        };
+        let raw = r#"{"item":"café-42"}"#;
+        let pretty = "{\n  \"item\": \"café-42\"\n}";
+        for (wrap, display) in [(false, pretty), (true, raw)] {
+            let mut rt = runtime(response(raw, Some(pretty)));
+            rt.update(|s, _| s.ws.preferences.wrap = wrap);
+            rt.frame(0.);
+            if display == raw {
+                rt.click_by_role("button", "Raw view");
+            }
+            let payload = |rt: &rune::Runtime<State>| {
+                rt.elements()
+                    .into_iter()
+                    .find(|e| e.key.as_deref() == Some("response-text"))
+                    .unwrap()
+            };
+            let [x, y, _, h] = payload(&rt).rect;
+            rt.pointer_move(x + 1., y + h / 2.);
+            assert_eq!(rt.cursor(), rune::Cursor::Text);
+            rt.pointer_down(x + 1., y + h / 2.);
+            rt.pointer_up(x + 1., y + h / 2.);
+            rt.frame(0.);
+            assert!(payload(&rt).focused && payload(&rt).caret.is_some());
+
+            let line = display.lines().find(|line| line.contains("café")).unwrap();
+            for _ in 0..line.find("café").unwrap() {
+                rt.key(KeyEvent {
+                    key: Key::Right,
+                    mods: Mods::NONE,
+                });
+            }
+            for _ in "café".chars() {
+                rt.key(KeyEvent {
+                    key: Key::Right,
+                    mods: Mods::SHIFT,
+                });
+            }
+            rt.key(command('c'));
+            rt.frame(0.);
+            assert_eq!(rt.take_copy_request().as_deref(), Some("café"));
+            rt.key(command('a'));
+            rt.frame(0.);
+            assert_eq!(rt.selected_text().as_deref(), Some(display));
+            rt.key(KeyEvent {
+                key: Key::Backspace,
+                mods: Mods::NONE,
+            });
+            rt.paste("ignored");
+            rt.frame(0.);
+            assert_eq!(payload(&rt).text.as_deref(), Some(display));
+            assert_eq!(rt.state.tab().response.as_ref().unwrap().raw, raw);
+        }
+    }
+
+    #[test]
+    fn double_click_selects_a_response_word_without_quotes() {
+        let mut rt = runtime(response(r#""example""#, None));
+        rt.click("response-text");
+        rt.click("response-text");
+        assert_eq!(rt.selected_text().as_deref(), Some("example"));
+    }
+
+    #[test]
+    fn dragging_across_a_match_copies_the_value_in_a_long_response_line() {
+        let raw = format!(
+            r#"{{"item":"{}sample-value{}"}}"#,
+            "a".repeat(400),
+            "b".repeat(400)
+        );
+        let mut rt = runtime(response(&raw, None));
+        rt.click_by_role("button", "Find in response");
+        rt.paste("sample-value");
+        rt.frame(0.);
+        let [x, y, w, h] = rt
+            .elements()
+            .iter()
+            .find(|e| e.key.as_deref() == Some("active-match"))
+            .unwrap()
+            .rect;
+        rt.pointer_down(x + 1., y + h / 2.);
+        rt.pointer_move(x + w - 1., y + h / 2.);
+        rt.pointer_up(x + w - 1., y + h / 2.);
+        rt.frame(0.);
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Command('c'),
+            mods: rune::Mods::CMD,
+        });
+        rt.frame(0.);
+        assert_eq!(rt.take_copy_request().as_deref(), Some("sample-value"));
     }
 
     #[test]

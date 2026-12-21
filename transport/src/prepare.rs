@@ -121,10 +121,10 @@ pub(super) fn build(
         }
         builder = builder.body(upload(&draft.file_path, MAX_UPLOAD_BYTES)?);
     } else if draft.body_kind != Body::None {
-        let text = if draft.body_kind == Body::Form {
-            model::expand_form(&draft.body, vars)?
-        } else {
-            resolve(&draft.body)?
+        let text = match draft.body_kind {
+            Body::Form => model::expand_form(&draft.body, vars)?,
+            Body::Json => resolve(&model::json_body::strip_comments(&draft.body)?)?,
+            _ => resolve(&draft.body)?,
         };
         let mime = match draft.body_kind {
             Body::Json => {

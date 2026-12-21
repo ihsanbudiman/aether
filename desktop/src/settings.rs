@@ -14,6 +14,7 @@ use rune::TextStyle;
 pub enum Page {
     #[default]
     General,
+    Account,
     Appearance,
     Requests,
     Responses,
@@ -37,6 +38,7 @@ pub fn panel(s: &State) -> El {
         .border_sides([0., 1., 0., 0.], rgb(EDGE));
     for (page, name) in [
         (Page::General, "General"),
+        (Page::Account, "Account"),
         (Page::Appearance, "Appearance"),
         (Page::Requests, "Requests"),
         (Page::Responses, "Responses"),
@@ -61,7 +63,13 @@ pub fn panel(s: &State) -> El {
             item.hover_fill(rgb(HOVER))
         };
         nav = nav.child(
-            action(item, name, move |s, _| s.settings_page = page).key(format!("settings-{name}")),
+            action(item, name, move |s, _| {
+                s.settings_page = page;
+                if page == Page::Account {
+                    s.refresh_all_account_keys();
+                }
+            })
+            .key(format!("settings-{name}")),
         );
     }
     nav = nav
@@ -69,6 +77,7 @@ pub fn panel(s: &State) -> El {
         .child(label(concat!("Aether ", env!("CARGO_PKG_VERSION")), 12., MUT).pl(10.));
     let content = match s.settings_page {
         Page::General => general(s),
+        Page::Account => account(s),
         Page::Appearance => appearance(s),
         Page::Requests => requests(s),
         Page::Responses => responses(s),
@@ -124,6 +133,112 @@ fn general(s: &State) -> El {
             label("Saving with history off clears the existing history.", 12., WARNING).wrap_anywhere()
         },
     ])
+}
+
+fn account(s: &State) -> El {
+    let accounts = s.account_rows();
+    let mut page = section("Account").child(hint(
+        "Connected servers, your own password, and your personal API keys on each server.",
+    ));
+    if accounts.is_empty() {
+        page = page
+            .child(hint("No connected servers yet."))
+            .child(secondary("Connect server…", State::add_workspace));
+    } else {
+        for (key, server_name, origin, email) in accounts {
+            let display = if server_name.is_empty() {
+                origin.clone()
+            } else {
+                server_name
+            };
+            let keys = s.account_keys_list(&key);
+            let mut card = col()
+                .gap(6.)
+                .padding(10.)
+                .radius(6.)
+                .fill(rgb(WELL))
+                .border(1., rgb(EDGE))
+                .child(
+                    line(8.)
+                        .child(
+                            col()
+                                .gap(2.)
+                                .grow(1.)
+                                .min_w(0.)
+                                .child(bold(&display, 13., INK))
+                                .child(hint(&format!("{origin} · {email}"))),
+                        )
+                        .child({
+                            let key = key.clone();
+                            secondary("Change password…", move |s| s.open_password_dialog(&key))
+                        }),
+                )
+                .child(
+                    line(6.)
+                        .child({
+                            let key = key.clone();
+                            secondary("Create API key…", move |s| s.open_create_key_dialog(&key))
+                        })
+                        .child({
+                            let key = key.clone();
+                            secondary("Refresh keys", move |s| s.refresh_account_keys(&key))
+                        }),
+                );
+            if keys.is_empty() {
+                card = card.child(hint(
+                    "No keys loaded yet. Use Refresh keys to list your API keys and desktop sessions.",
+                ));
+            } else {
+                for api_key in keys {
+                    let label = api_key.label.clone().unwrap_or_else(|| {
+                        let short: String = api_key.id.chars().take(8).collect();
+                        format!("{short}…")
+                    });
+                    let kind = if api_key.kind == "session" {
+                        "Desktop session"
+                    } else {
+                        "API key"
+                    };
+                    let status = if api_key.revoked {
+                        "Revoked".to_owned()
+                    } else if let Some(expires) = api_key.expires_at {
+                        let date = chrono::DateTime::from_timestamp(expires, 0)
+                            .map(|d| d.format("%Y-%m-%d").to_string())
+                            .unwrap_or_default();
+                        format!("Active · expires {date}")
+                    } else {
+                        "Active · never expires".to_owned()
+                    };
+                    let is_this_device = api_key.current;
+                    let mut row = line(8.).child(
+                        col()
+                            .gap(2.)
+                            .grow(1.)
+                            .min_w(0.)
+                            .child(bold(&label, 12., INK))
+                            .child(hint(&format!(
+                                "{kind}{} · {status} · {}",
+                                if is_this_device { " (This device)" } else { "" },
+                                api_key.id
+                            ))),
+                    );
+                    if is_this_device {
+                        row = row.child(caption("This device", 11., 500., MUT));
+                    } else if !api_key.revoked {
+                        let account_key = key.clone();
+                        let id = api_key.id.clone();
+                        row = row.child(secondary("Revoke", move |s| {
+                            s.revoke_account_key(&account_key, &id)
+                        }));
+                    }
+                    card = card.child(row);
+                }
+            }
+            page = page.child(card);
+        }
+        page = page.child(secondary("Connect server…", State::add_workspace));
+    }
+    page
 }
 
 fn appearance(s: &State) -> El {

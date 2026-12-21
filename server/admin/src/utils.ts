@@ -1,10 +1,23 @@
-import type { ActivityEvent, ApiKey, ThemeChoice } from "./types";
+import type { AccessUpdate, ActivityEvent, ThemeChoice } from "./types";
+
+export const ACCESS_UPDATE_CHUNK_SIZE = 200;
+
+export function chunkAccessUpdates(
+  updates: AccessUpdate[],
+  size = ACCESS_UPDATE_CHUNK_SIZE,
+): AccessUpdate[][] {
+  const chunks: AccessUpdate[][] = [];
+  for (let index = 0; index < updates.length; index += size) {
+    chunks.push(updates.slice(index, index + size));
+  }
+  return chunks;
+}
 
 export function shortId(id: string): string {
   return id.length > 12 ? id.slice(0, 8) + "…" : id;
 }
 
-export function keyStatus(key: ApiKey, now: number): "active" | "expired" | "revoked" {
+export function keyStatus(key: { revoked: boolean; expires_at: number | null }, now: number): "active" | "expired" | "revoked" {
   if (key.revoked) return "revoked";
   if (key.expires_at === null) return "active";
   return key.expires_at <= now ? "expired" : "active";
@@ -50,14 +63,26 @@ const ACTION_LABELS: Record<string, string> = {
   "account.update": "Updated admin account",
   "account.2fa.enable": "Enabled two-factor auth",
   "account.2fa.disable": "Disabled two-factor auth",
+  "auth.setup": "Completed server setup",
+  "auth.login": "Signed in to desktop",
+  "auth.logout": "Signed out of desktop",
+  "account.password": "Changed password",
+  "account.key_create": "Created API key",
+  "account.key_revoke": "Revoked API key",
   "workspace.create": "Created workspace",
   "workspace.rename": "Renamed workspace",
+  "workspace.default_role": "Changed default workspace access",
   "workspace.archive": "Archived workspace",
   "workspace.restore": "Restored workspace",
   "member.create": "Added member",
+  "member.bulk_create": "Bulk-added members",
   "member.rename": "Renamed member",
+  "member.email": "Updated member email",
+  "member.reset_password": "Reset member password",
   "member.disable": "Disabled member",
   "member.enable": "Enabled member",
+  "access.invite": "Invited member to workspace",
+  "access.default": "Set workspace access to default",
   "access.editor": "Granted Editor access",
   "access.viewer": "Granted Viewer access",
   "access.remove": "Removed workspace access",
@@ -76,9 +101,7 @@ export function describeActivity(event: ActivityEvent, names: Map<string, string
   const resolved = parts
     .filter(part => part !== "replaces" && part !== "admin" && part !== "server")
     .map(part => names.get(part) ?? shortId(part));
-  const actorName = event.action.startsWith("item.")
-    ? names.get(event.actor) ?? event.actor
-    : event.actor;
+  const actorName = names.get(event.actor) ?? event.actor;
   return {
     label,
     actorName,

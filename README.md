@@ -47,19 +47,20 @@ Use a reference such as `{{api_token}}` in **Authorization**.
 
 [All shortcuts](docs/guide.md#workspace-shortcuts) · [Response tools](docs/guide.md#inspect-a-response) · [Command-line runner](docs/guide.md#command-line-runner)
 
-## Shared workspaces
+## Shared collections
 
-To join a team, open the workspace menu and select **Connect server…**.
-Paste the administrator’s **Copy both** snippet into either field, then select **Connect**.
-Aether selects your unadded workspaces and immediately opens the connected workspace.
-Viewers can open requests and send them immediately. Editors can also save changes and import collections.
+To join a team, open the workspace menu and select **Connect server…**, enter the server URL and your email and password, then select **Connect**. On a brand-new server, the first user can complete first-run setup (admin email + password) from the same dialog. If an administrator gave you a temporary password, Aether asks you to choose a new password before opening collections. The administrator’s legacy **Copy both** snippet can still be pasted into the Server URL field (or the API key field) to switch to API-key sign-in.
 
-Shared workspaces sync only allowlisted request template fields. Marked secrets cannot be shared.
+Any signed-in user can create a collection and becomes its collection admin, choosing whether invited members default to **Viewer** or **Editor**. Collection admins invite colleagues by email from **Collection access…** and can set per-user overrides or remove access. The server administrator always has access to every collection. Invited collections appear under the server in the workspace switcher and **Connections**; viewers can open requests and send them immediately, while editors can also save changes and import collections.
+
+**Settings → Account** lists your connected servers, lets you change your password, and manages your own personal API keys per server. Create a key with an optional label and expiry, copy the token once (it is never stored or shown again), and revoke keys or desktop sessions you no longer use.
+
+Shared collections sync only allowlisted request template fields. Marked secrets cannot be shared.
 Environments, marked secrets, scripts, responses, files and certificates stay on your device.
 Editors use **Save** to share changes. Teammates can read values you type directly into the template, even in its history.
 
 To run the server locally, run `docker compose up -d` from the repository root.
-Open [http://localhost:8080](http://localhost:8080) and create an admin account with a username and password.
+Open [http://localhost:8080](http://localhost:8080) and create an admin account with an email and password.
 
 [Server quick start](server/README.md#quick-start-local) · [Connect and resolve conflicts](docs/guide.md#shared-workspaces) · [Deploy a team server](server/DEPLOY.md)
 

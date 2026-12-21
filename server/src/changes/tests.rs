@@ -242,7 +242,7 @@ fn one_strong_item_tag_is_required_and_workspace_tags_never_authorize_a_save() {
     let mut headers = HeaderMap::new();
     assert_eq!(
         condition(&headers, false),
-        Err(Error(StatusCode::PRECONDITION_REQUIRED))
+        Err(Error::new(StatusCode::PRECONDITION_REQUIRED))
     );
     for tag in [
         "*",
@@ -282,7 +282,7 @@ fn snapshot_limit_includes_escaped_author_names_even_on_deletion_markers() {
     assert!(snapshot_entry_bytes(None, &plain, others, count).is_ok());
     assert_eq!(
         snapshot_entry_bytes(None, &escaped, others, count),
-        Err(Error(StatusCode::PAYLOAD_TOO_LARGE))
+        Err(Error::new(StatusCode::PAYLOAD_TOO_LARGE))
     );
 }
 
@@ -312,7 +312,7 @@ fn server_rejects_local_fields_and_literal_credentials_before_they_can_enter_his
     auth.value = "synthetic literal".into();
     assert_eq!(
         change(body, 0).err(),
-        Some(Error(StatusCode::UNPROCESSABLE_ENTITY))
+        Some(Error::new(StatusCode::UNPROCESSABLE_ENTITY))
     );
     let mut deletion = mutation(Action::Delete);
     deletion.item = Some(folder("not a tombstone"));

@@ -1,4 +1,16 @@
-import type { AccessUpdate, AdminState, IssuedKey, Session } from "./types";
+import type {
+  AccessUpdate,
+  AdminState,
+  BulkCreateResult,
+  CreatedAccountKey,
+  IssuedKey,
+  MemberAssignment,
+  MemberState,
+  Role,
+  Session,
+  WorkspaceAccess,
+  WorkspaceAccessMember,
+} from "./types";
 
 export class ApiError extends Error {
   constructor(
@@ -16,8 +28,19 @@ export function errorMessage(error: unknown): string {
     : "Cannot reach the server. Check your connection and try again.";
 }
 
+const SESSION_FORBIDDEN_MESSAGES = new Set([
+  "Invalid origin or CSRF token.",
+  "Change your password before continuing.",
+  "Your session has expired. Please sign in again.",
+]);
+
 export function isSessionExpired(error: unknown): boolean {
-  return error instanceof ApiError && !error.mfaRequired && (error.status === 401 || error.status === 403);
+  return (
+    error instanceof ApiError &&
+    !error.mfaRequired &&
+    (error.status === 401 ||
+      (error.status === 403 && SESSION_FORBIDDEN_MESSAGES.has(error.message)))
+  );
 }
 
 async function request<T>(endpoint: string, write?: { csrf: string; body: object }): Promise<T> {
@@ -66,6 +89,13 @@ export async function getSession(): Promise<Session> {
   }
   return {
     ...result,
+    kind: result.kind === "admin" || result.kind === "member" ? result.kind : null,
+    is_server_admin: result.is_server_admin === true,
+    must_change_password: result.must_change_password === true,
+    member_id: typeof result.member_id === "string" ? result.member_id : "",
+    display_name: typeof result.display_name === "string" ? result.display_name : "",
+    username: typeof result.username === "string" ? result.username : "",
+    email: typeof result.email === "string" ? result.email : "",
     server_name: result.server_name || "Aether",
   };
 }
@@ -83,14 +113,18 @@ export async function getState(): Promise<AdminState> {
   return result;
 }
 
-export function setup(csrf: string, username: string, password: string, serverName?: string) {
-  const body: Record<string, string> = { username, password };
-  if (serverName?.trim()) body.server_name = serverName.trim();
+export function setup(
+  csrf: string,
+  payload: { email: string; name?: string; password: string; server_name?: string },
+) {
+  const body: Record<string, string> = { email: payload.email, password: payload.password };
+  if (payload.name?.trim()) body.name = payload.name.trim();
+  if (payload.server_name?.trim()) body.server_name = payload.server_name.trim();
   return request<Record<string, never>>("setup", { csrf, body });
 }
 
-export function login(csrf: string, username: string, password: string, otp?: string) {
-  const body: Record<string, string> = { username, password };
+export function login(csrf: string, email: string, password: string, otp?: string) {
+  const body: Record<string, string> = { email, password };
   if (otp?.trim()) body.otp = otp.trim();
   return request<{ recovery_remaining?: number }>("login", { csrf, body });
 }
@@ -101,16 +135,34 @@ export function logout(csrf: string) {
 
 export function saveWorkspace(
   csrf: string,
-  payload: { id?: string; name: string; archived?: boolean },
+  payload: { id?: string; name: string; archived?: boolean; default_role?: Role },
 ) {
   return request<{ id: string }>("workspaces", { csrf, body: payload });
 }
 
 export function saveMember(
   csrf: string,
-  payload: { id?: string; name: string; disabled?: boolean },
+  payload: {
+    id?: string;
+    name?: string;
+    email?: string;
+    password?: string;
+    disabled?: boolean;
+    must_change_password?: boolean;
+  },
 ) {
   return request<{ id: string }>("members", { csrf, body: payload });
+}
+
+export function bulkCreateMembers(
+  csrf: string,
+  payload: {
+    users: { email: string; name?: string }[];
+    initial_password: string;
+    must_change_password?: boolean;
+  },
+) {
+  return request<BulkCreateResult>("members/bulk", { csrf, body: payload });
 }
 
 export function updateAccess(csrf: string, updates: AccessUpdate[]) {
@@ -148,9 +200,15 @@ export function updateSettings(csrf: string, serverName: string) {
 
 export function updateAccount(
   csrf: string,
-  payload: { current_password: string; username?: string; new_password?: string },
+  payload: {
+    current_password: string;
+    username?: string;
+    email?: string;
+    name?: string;
+    new_password?: string;
+  },
 ) {
-  return request<{ username: string }>("account", { csrf, body: payload });
+  return request<{ username: string; email?: string }>("account", { csrf, body: payload });
 }
 
 export async function startTwoFactor(csrf: string, currentPassword: string): Promise<string> {
@@ -180,4 +238,102 @@ export function disableTwoFactor(csrf: string, currentPassword: string) {
     csrf,
     body: { current_password: currentPassword },
   });
+}
+
+export async function getMemberState(): Promise<MemberState> {
+  const result = await request<MemberState>("me/state");
+  if (
+    !result.server ||
+    !result.member ||
+    !Array.isArray(result.workspaces) ||
+    !Array.isArray(result.keys)
+  ) {
+    throw new ApiError("Invalid member state response.", 502);
+  }
+  return result;
+}
+
+export function changeOwnPassword(
+  csrf: string,
+  payload: { current_password: string; new_password: string; otp?: string },
+) {
+  const body: Record<string, string> = {
+    current_password: payload.current_password,
+    new_password: payload.new_password,
+  };
+  if (payload.otp?.trim()) body.otp = payload.otp.trim();
+  return request<{ must_change_password: boolean }>("me/password", { csrf, body });
+}
+
+export function createMemberWorkspace(
+  csrf: string,
+  payload: { name: string; default_role: Role },
+) {
+  return request<MemberAssignment>("me/workspaces", { csrf, body: payload });
+}
+
+export function updateMemberWorkspace(
+  csrf: string,
+  workspaceId: string,
+  payload: { name?: string; default_role?: Role },
+) {
+  return request<MemberAssignment>(
+    `me/workspaces/${encodeURIComponent(workspaceId)}`,
+    { csrf, body: payload },
+  );
+}
+
+export function getMemberWorkspaceAccess(workspaceId: string) {
+  return request<WorkspaceAccess>(
+    `me/workspaces/${encodeURIComponent(workspaceId)}/members`,
+  );
+}
+
+export function inviteWorkspaceMember(
+  csrf: string,
+  workspaceId: string,
+  payload: { email: string; role?: Role | null },
+) {
+  const body: Record<string, unknown> = { email: payload.email };
+  if (payload.role) body.role = payload.role;
+  return request<WorkspaceAccessMember>(
+    `me/workspaces/${encodeURIComponent(workspaceId)}/members`,
+    { csrf, body },
+  );
+}
+
+export function updateWorkspaceMemberRole(
+  csrf: string,
+  workspaceId: string,
+  memberId: string,
+  role: Role | null,
+) {
+  return request<WorkspaceAccessMember>(
+    `me/workspaces/${encodeURIComponent(workspaceId)}/members/${encodeURIComponent(memberId)}/role`,
+    { csrf, body: { role } },
+  );
+}
+
+export function removeWorkspaceMember(csrf: string, workspaceId: string, memberId: string) {
+  return request<Record<string, never>>(
+    `me/workspaces/${encodeURIComponent(workspaceId)}/members/${encodeURIComponent(memberId)}/remove`,
+    { csrf, body: {} },
+  );
+}
+
+export async function createOwnKey(
+  csrf: string,
+  payload: { label?: string; days: number | null },
+): Promise<CreatedAccountKey> {
+  const body: Record<string, unknown> = { days: payload.days };
+  if (payload.label?.trim()) body.label = payload.label.trim();
+  const result = await request<CreatedAccountKey>("me/keys", { csrf, body });
+  if (!result.key) {
+    throw new ApiError("Server did not return the new API key.", 502);
+  }
+  return result;
+}
+
+export function revokeOwnKey(csrf: string, id: string) {
+  return request<Record<string, never>>("me/keys/revoke", { csrf, body: { id } });
 }

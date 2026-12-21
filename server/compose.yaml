@@ -17,7 +17,7 @@ services:
       retries: 12
 
   server:
-    image: ${AETHER_IMAGE:-ghcr.io/ihsanbudiman/aether-server:latest}
+    image: ${AETHER_IMAGE:-ghcr.io/ihsanbudiman/aether-server:server-v0.1.1}
     restart: unless-stopped
     depends_on:
       db:
@@ -25,6 +25,7 @@ services:
     environment:
       AETHER_PUBLIC_URL: ${AETHER_PUBLIC_URL:?Set AETHER_PUBLIC_URL to your HTTPS URL}
       AETHER_SERVER_NAME: ${AETHER_SERVER_NAME:-Aether}
+      AETHER_TRUSTED_PROXIES: ${AETHER_TRUSTED_PROXIES:-}
       DATABASE_URL: postgresql://aether:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@db:5432/aether
     networks: [default, database]
     ports:

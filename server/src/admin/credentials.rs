@@ -1,28 +1,18 @@
-use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use ring::{
-    digest, hmac,
-    rand::{SecureRandom, SystemRandom},
-};
+use ring::hmac;
 
 use super::{Error, Result};
 
 pub(super) fn random<const N: usize>() -> Result<[u8; N]> {
-    let mut bytes = [0; N];
-    SystemRandom::new()
-        .fill(&mut bytes)
-        .map_err(|_| Error::INTERNAL)?;
-    Ok(bytes)
+    crate::credentials::random::<N>().map_err(|_| Error::INTERNAL)
 }
 
 pub(super) fn token() -> Result<String> {
-    Ok(URL_SAFE_NO_PAD.encode(random::<32>()?))
+    crate::credentials::token().map_err(|_| Error::INTERNAL)
 }
 
 pub(super) fn sha256(text: &str) -> Vec<u8> {
-    digest::digest(&digest::SHA256, text.as_bytes())
-        .as_ref()
-        .to_vec()
+    crate::credentials::sha256(text)
 }
 
 fn tag(key: &str, purpose: &[u8]) -> Vec<u8> {
@@ -46,26 +36,15 @@ pub(super) fn valid_csrf(cookie: &str, csrf: &str) -> bool {
 }
 
 pub(super) async fn hash_password(password: String) -> Result<String> {
-    let salt = SaltString::encode_b64(&random::<16>()?).map_err(|_| Error::INTERNAL)?;
-    tokio::task::spawn_blocking(move || {
-        Argon2::default()
-            .hash_password(password.as_bytes(), &salt)
-            .map(|hash| hash.to_string())
-            .map_err(|_| Error::INTERNAL)
-    })
-    .await
-    .map_err(|_| Error::INTERNAL)?
+    crate::credentials::hash_password(password)
+        .await
+        .map_err(|_| Error::INTERNAL)
 }
 
 pub(super) async fn verify_password(password: String, hash: String) -> Result<bool> {
-    tokio::task::spawn_blocking(move || {
-        let parsed = PasswordHash::new(&hash).map_err(|_| Error::INTERNAL)?;
-        Ok(Argon2::default()
-            .verify_password(password.as_bytes(), &parsed)
-            .is_ok())
-    })
-    .await
-    .map_err(|_| Error::INTERNAL)?
+    crate::credentials::verify_password(password, hash)
+        .await
+        .map_err(|_| Error::INTERNAL)
 }
 
 pub(super) struct RecoverySet {
@@ -90,7 +69,7 @@ impl RecoverySet {
     }
 }
 
-pub(super) fn consume_recovery(hashes: &[Vec<u8>], candidate: &str) -> Option<Vec<Vec<u8>>> {
+pub(crate) fn consume_recovery(hashes: &[Vec<u8>], candidate: &str) -> Option<Vec<Vec<u8>>> {
     let trimmed = candidate.trim();
     if trimmed.is_empty() || trimmed.len() > 64 || trimmed.bytes().any(|b| b.is_ascii_control()) {
         return None;
@@ -127,7 +106,7 @@ fn totp(secret: &[u8], step: i64) -> String {
     format!("{:06}", value % 1_000_000)
 }
 
-pub(super) fn unused_step(secret: &[u8], last: i64, now: i64, otp: &str) -> Option<i64> {
+pub(crate) fn unused_step(secret: &[u8], last: i64, now: i64, otp: &str) -> Option<i64> {
     let cleaned: String = otp.chars().filter(|c| !c.is_whitespace()).collect();
     if cleaned.len() != 6 || !cleaned.bytes().all(|b| b.is_ascii_digit()) {
         return None;

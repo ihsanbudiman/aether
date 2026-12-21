@@ -165,6 +165,48 @@ fn request_preserves_url_headers_content_type_and_json_bytes() {
 }
 
 #[test]
+fn json_comments_are_removed_before_expansion_but_raw_is_literal() {
+    let client = Client::new().unwrap();
+    let source = r#"{
+  "name": "{{name}}", // use this one
+  // "name": "{{disabled}}",
+  /* "alternate": "héllo",
+     "other": "{{absent}}", */
+  "url": "https://example.test/a/*b*/",
+  "quoted": "\"//still text"
+}"#;
+    for kind in [Body::Json, Body::Raw] {
+        let (base, wire) = reply("204 No Content", "", b"");
+        let mut request = draft(base);
+        request.method = "POST".into();
+        request.body_kind = kind;
+        request.body = source.into();
+        let mut vars = Vars::from([("name".into(), "Ada // /*test*/".into())]);
+        if kind == Body::Raw {
+            vars.insert("disabled".into(), "second".into());
+            vars.insert("absent".into(), "third".into());
+        }
+        assert!(request.missing(&vars).is_empty());
+        execute(&client, request, vars.clone()).unwrap();
+        let message = wire.recv_timeout(WAIT).unwrap();
+        let (headers, body) = message.split_once("\r\n\r\n").unwrap();
+        if kind == Body::Raw {
+            assert_eq!(body, model::expand(source, &vars).unwrap());
+        } else {
+            assert!(headers.contains("content-type: application/json"));
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(body).unwrap(),
+                serde_json::json!({
+                    "name": "Ada // /*test*/",
+                    "url": "https://example.test/a/*b*/",
+                    "quoted": "\"//still text"
+                })
+            );
+        }
+    }
+}
+
+#[test]
 fn sends_all_auth_modes_and_body_types() {
     let client = Client::new().unwrap();
     for (auth, key, secret, expected, kind, body, mime) in [

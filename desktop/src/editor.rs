@@ -4,6 +4,7 @@ use model::{Auth, Body, METHODS, Part, Request, Row};
 use rune::{TextHighlight, TextStyle};
 use rune_kit::{Placement, Select, SelectAppearance};
 
+mod json;
 mod variables;
 
 const PARAMS: usize = 0;
@@ -409,7 +410,18 @@ fn has_missing_reference(value: &str, missing: &[String]) -> bool {
 }
 
 fn highlights(value: &str, missing: &[String]) -> Vec<TextHighlight> {
-    references(value)
+    reference_highlights([(0, value)], missing)
+}
+
+fn reference_highlights<'a>(
+    parts: impl IntoIterator<Item = (usize, &'a str)>,
+    missing: &[String],
+) -> Vec<TextHighlight> {
+    parts
+        .into_iter()
+        .flat_map(|(start, part)| {
+            references(part).map(move |(r, name)| (start + r.start..start + r.end, name))
+        })
         .map(|(range, name)| {
             let (bg, fg) = if missing.iter().any(|m| m == name) {
                 (WARNING_BG, WARNING)
@@ -1136,20 +1148,6 @@ pub(crate) fn authorization(
     )
 }
 
-fn format_json(s: &mut State) {
-    let result = serde_json::from_str::<serde_json::Value>(&s.tab().request.body)
-        .and_then(|json| serde_json::to_string_pretty(&json));
-    match result {
-        Ok(pretty) if s.tab().request.body != pretty => s.edit(|r| r.body = pretty),
-        Ok(_) => (),
-        Err(err) => s.notify(&format!(
-            "Invalid JSON at line {}, column {}.",
-            err.line(),
-            err.column()
-        )),
-    }
-}
-
 // URL-encoded form rows are stored as parts (name/value/enabled, like
 // multipart fields); Request::body holds the encoded enabled rows and is
 // what gets sent. Every row edit re-syncs the encoded body, so disabling a
@@ -1430,7 +1428,7 @@ fn body_text(
     s: &State,
     key: &str,
     placeholder: &str,
-    highlight_syntax: bool,
+    is_json: bool,
     missing: &[String],
     room: f32,
 ) -> El {
@@ -1444,16 +1442,23 @@ fn body_text(
         .radius(6.)
         .border(1., rgb(EDGE))
         .focus_within_ring(1., -1., rgb(PRIMARY));
-    if highlight_syntax {
-        input = input.color(rgb(JSON_INPUT));
+    if is_json {
+        input = input.color(rgb(JSON_INPUT)).on_input_key(json::key);
     }
     // Keep large pastes editable without rebuilding thousands of decorations
     // on every caret movement. Formatting and template resolution still work.
     if value.len() <= 32 * 1024 {
-        if highlight_syntax {
+        if is_json {
             input = input.color_spans_shared(syntax(value).into());
+            if value.contains("{{") {
+                input = input.text_highlights(reference_highlights(
+                    model::json_body::active_parts(value),
+                    missing,
+                ));
+            }
+        } else {
+            input = input.text_highlights(highlights(value, missing));
         }
-        input = input.text_highlights(highlights(value, missing));
     }
     input
 }
@@ -1959,10 +1964,21 @@ fn body(s: &State, missing: &[String], room: f32, width: f32, overlays: &mut Vec
     }
     tools = tools.child(spacer());
     if !graphql && kind == Body::Json {
+        tools = tools.child(crate::dialogs::action(
+            button("//", None)
+                .key("comment-json")
+                .help(key_hint!("Toggle line comment  ", "/"))
+                .preserve_focus_on_press(true),
+            "Toggle line comment",
+            |s, tx| {
+                json::toggle(s);
+                tx.focus("body-text", false);
+            },
+        ));
         tools = tools.child(click(
             button("Format", None).key("format-json"),
             "Format JSON",
-            format_json,
+            json::format,
         ));
     }
     if !graphql && kind == Body::Form {

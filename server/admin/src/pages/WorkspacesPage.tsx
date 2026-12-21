@@ -3,7 +3,7 @@ import { Archive, FolderClosed, Pencil, Plus, RotateCcw, Search, Users } from "l
 import * as api from "../api";
 import { AccessModal } from "../components/AccessModal";
 import { Modal } from "../components/Modal";
-import type { AdminState, Workspace } from "../types";
+import type { AdminState, Role, Workspace } from "../types";
 
 interface Props {
   state: AdminState;
@@ -19,6 +19,7 @@ export function WorkspacesPage({ state, csrf, onRefresh, onExpired }: Props) {
   const [archiving, setArchiving] = useState<Workspace>();
   const [accessTarget, setAccessTarget] = useState<Workspace>();
   const [nameInput, setNameInput] = useState("");
+  const [defaultRole, setDefaultRole] = useState<Role>("editor");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
@@ -34,12 +35,14 @@ export function WorkspacesPage({ state, csrf, onRefresh, onExpired }: Props) {
 
   function openCreate() {
     setNameInput("");
+    setDefaultRole("editor");
     setError("");
     setEditor({ mode: "create" });
   }
 
-  function openRename(workspace: Workspace) {
+  function openEdit(workspace: Workspace) {
     setNameInput(workspace.name);
+    setDefaultRole(workspace.default_role);
     setError("");
     setEditor({ mode: "rename", workspace });
   }
@@ -53,9 +56,9 @@ export function WorkspacesPage({ state, csrf, onRefresh, onExpired }: Props) {
     setError("");
     try {
       const id = editor.mode === "rename" ? editor.workspace.id : undefined;
-      await api.saveWorkspace(csrf, { id, name: trimmed });
+      await api.saveWorkspace(csrf, { id, name: trimmed, default_role: defaultRole });
       setEditor(undefined);
-      await onRefresh(id ? "Workspace renamed." : `Created workspace "${trimmed}".`);
+      await onRefresh(id ? "Workspace updated." : `Created workspace "${trimmed}".`);
     } catch (err) {
       const msg = api.errorMessage(err);
       if (api.isSessionExpired(err)) {
@@ -172,6 +175,9 @@ export function WorkspacesPage({ state, csrf, onRefresh, onExpired }: Props) {
                 role: m.role,
                 member: state.members.find(person => person.id === m.member_id),
               }));
+            const owner = workspace.owner_id
+              ? state.members.find(person => person.id === workspace.owner_id)
+              : undefined;
             return (
               <div key={workspace.id} className="entity-card">
                 <div className="entity-main">
@@ -180,23 +186,33 @@ export function WorkspacesPage({ state, csrf, onRefresh, onExpired }: Props) {
                     <span className={workspace.archived ? "status-dot status-warn" : "status-dot status-ok"}>
                       {workspace.archived ? "Archived" : "Active"}
                     </span>
+                    <span className="pill">
+                      Default: {workspace.default_role === "editor" ? "Editor" : "Viewer"}
+                    </span>
                   </div>
                   <div className="entity-meta">
-                    {assigned.length ? (
-                      <div className="pill-row">
-                        {assigned.slice(0, 5).map(({ member, role }) => (
-                          <span key={member?.id ?? role} className="pill">
-                            {member?.name ?? "Unknown"}
-                            <span className="pill-meta">
-                              {role === "editor" ? "Editor" : "Viewer"}
-                            </span>
+                    <div className="pill-row">
+                      <span className="pill" title={owner?.email ?? undefined}>
+                        {owner ? owner.name : workspace.owner_id ? "Unknown owner" : "No owner"}
+                        <span className="pill-meta">Owner</span>
+                      </span>
+                      {assigned.slice(0, 5).map(({ member, role }) => (
+                        <span
+                          key={member?.id ?? "unknown"}
+                          className="pill"
+                          title={member?.email ?? undefined}
+                        >
+                          {member?.name ?? "Unknown"}
+                          <span className="pill-meta">
+                            {(role ?? workspace.default_role) === "editor" ? "Editor" : "Viewer"}
                           </span>
-                        ))}
-                        {assigned.length > 5 && (
-                          <span className="pill">+{assigned.length - 5} more</span>
-                        )}
-                      </div>
-                    ) : (
+                        </span>
+                      ))}
+                      {assigned.length > 5 && (
+                        <span className="pill">+{assigned.length - 5} more</span>
+                      )}
+                    </div>
+                    {!assigned.length && (
                       <span className="muted-text">No members assigned yet</span>
                     )}
                   </div>
@@ -215,10 +231,10 @@ export function WorkspacesPage({ state, csrf, onRefresh, onExpired }: Props) {
                   <button
                     type="button"
                     className="btn btn-sm"
-                    onClick={() => openRename(workspace)}
+                    onClick={() => openEdit(workspace)}
                   >
                     <Pencil size={14} aria-hidden />
-                    Rename
+                    Edit
                   </button>
                   <button
                     type="button"
@@ -249,7 +265,7 @@ export function WorkspacesPage({ state, csrf, onRefresh, onExpired }: Props) {
 
       {editor && (
         <Modal
-          title={editor.mode === "create" ? "New workspace" : "Rename workspace"}
+          title={editor.mode === "create" ? "New workspace" : "Edit workspace"}
           busy={busy}
           onClose={() => setEditor(undefined)}
         >
@@ -267,6 +283,29 @@ export function WorkspacesPage({ state, csrf, onRefresh, onExpired }: Props) {
                 placeholder="e.g. Payments API"
               />
             </label>
+            <div className="field">
+              <span className="field-label">Default access for invited members</span>
+              <div className="segmented" role="group" aria-label="Default access">
+                {(
+                  [
+                    { value: "viewer", label: "Viewer" },
+                    { value: "editor", label: "Editor" },
+                  ] as const
+                ).map(opt => (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    className={defaultRole === opt.value ? "seg-btn seg-active" : "seg-btn"}
+                    aria-pressed={defaultRole === opt.value}
+                    disabled={busy}
+                    onClick={() => setDefaultRole(opt.value)}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+              <p className="hint">Applies to members invited without an explicit role.</p>
+            </div>
             {error && (
               <p className="alert" role="alert">
                 {error}
@@ -287,14 +326,16 @@ export function WorkspacesPage({ state, csrf, onRefresh, onExpired }: Props) {
                 disabled={
                   busy ||
                   !nameInput.trim() ||
-                  (editor.mode === "rename" && nameInput.trim() === editor.workspace.name)
+                  (editor.mode === "rename" &&
+                    nameInput.trim() === editor.workspace.name &&
+                    defaultRole === editor.workspace.default_role)
                 }
               >
                 {busy
                   ? "Saving…"
                   : editor.mode === "create"
                     ? "Create workspace"
-                    : "Save name"}
+                    : "Save changes"}
               </button>
             </div>
           </form>

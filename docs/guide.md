@@ -86,10 +86,18 @@ The response pane shows the elapsed time while a line traces the Aether logo. Wi
 | **Body** | Choose JSON, raw text, URL-encoded rows, multipart fields, binary files or GraphQL with JSON variables. |
 | **Settings** | Set the timeout, redirects, cookies, HTTP version, proxy, CA or client identity. |
 
+In **Body → JSON**, place the cursor on a line or select several lines. Click **//** or press **Ctrl+/** (**Cmd+/** on macOS) to comment or uncomment them. You can also type `/* ... */` around a block.
+
+**Format** and **Save** keep comments. Sending a request or copying it as cURL omits comments and skips variables inside them. If you comment out the last item, Aether also omits the comma immediately before the comment. Quoted text such as `"https://example.test"` stays intact. Use **Raw** to send comment markers literally.
+
+Comments remain visible in shared requests and exported Postman collections. Keep credentials in secret variables.
+
 For multipart uploads, select **Text** or **File** in the **Type** column. Uploads have a 64 MiB limit.
 The default timeout is 30 seconds. Cookies and redirects start off. Aether always verifies TLS certificates.
 
 ## Inspect a response
+
+Click inside the response body to place a read-only cursor. Drag, double-click a word, or hold **Shift** and use the arrow keys to select text. Press **Ctrl+C** (**Cmd+C** on macOS) to copy the selection. **Ctrl+A** selects the current page. The toolbar’s **Copy** button copies the full current view across pages.
 
 Choose **Auto**, **JSON**, **XML**, **Text**, **Hex** or **Base64** from the format menu.
 Use **Find** to highlight and jump to matches across pages. The filter icon opens the JSONPath and XPath tools. Aether supports common selectors. JSONPath displays up to 1,000 matches and limits formatted output to 10 MiB. Copy is unavailable when a filter is invalid or finds no matches.
@@ -174,9 +182,13 @@ Workspace changes run in the background. A read-only session cannot delete a wor
 
 ### Shared workspaces
 
-1. Ask the server admin for the server address and your personal API key. The admin key dialog shows both values and a **Copy both** button.
-2. Open the workspace menu and select **Connect server…**. Paste the **Copy both** snippet into either **Server URL** or **API key**. Aether reads both values from the snippet.
-3. Select **Connect**. Aether selects your unadded workspaces and immediately opens the connected workspace. The same workspace name can appear on different servers. Use **Connect server…** again to connect another server.
+1. Open the workspace menu and select **Connect server…**. Enter the server URL, email and password your server admin gave you. If you have a personal API key, choose **Use API key instead** or paste the **Copy both** snippet into **Server URL**.
+2. Select **Connect**. If you received a temporary password, choose a new one when prompted. On a new server, the first user can set up the administrator account here.
+3. Open the workspace menu or **Connections…** to find shared collections grouped by server. To start a collection, choose **New shared collection…** and set the default role for invited members.
+
+**Collection access.** The creator becomes the collection admin. Open **Collection access…** to invite an existing member by email, change a role or remove access. The server admin has access to every collection.
+
+**Account.** In **Settings → Account**, choose a server to change your password, create a personal API key or revoke keys and desktop sessions. Copy each new key when it appears. You can also sign in to the server’s web console at `/admin/` to manage your account.
 
 Aether uses the system keyring where available. All server API keys share one keyring item, so the keyring asks at most once per launch however many servers you connect, and the keys stay in memory for that session. Keys saved by earlier versions move into the shared item the first time they are used. If you cancel or deny the keyring prompt, servers stop syncing without asking again until you click **Sync now** or connect again. On Windows or without a keyring, enter the key again after restart. To replace a key, use **Connect server…** with the same server and account. Aether verifies the server identity when you connect.
 
@@ -198,7 +210,7 @@ Aether treats the initial workspace contents as trusted when you join. Check des
 
 **Conflicts.** Open **Connections…** and choose **Review…** beside the conflict. Compare the original, your edit and the server copy. **Use server** keeps the edit only in local history. **Keep mine** applies that edit to the current server version. **Edit JSON…** lets you edit the result. Confirm each pending save separately. Other independent requests continue to sync. Only Editors can resolve conflicts.
 
-**Disconnect.** Open **Connections…** to see the member name, role and sync state. Choose **Disconnect…** to disconnect a workspace, including the open workspace. Aether switches to Personal, removes the local synced copy and deletes the API key when no other workspace uses it. Disconnect does not revoke the key on the server. Only an administrator can revoke the key.
+**Disconnect.** Open **Connections…** to see your role and sync state. Choose **Disconnect…** to remove a collection’s synced copy from this device. Aether switches to Personal if the collection was open. Choose **Sign out…** to disconnect the server account. Manually issued API keys stay active until you or the server admin revoke them.
 
 **Administration.** Use the server website at `/admin` to manage members, roles, keys and workspaces. See [server setup](../server/DEPLOY.md) and [admin recovery](../server/ADMIN.md). The desktop and CLI builds do not require PostgreSQL, Node.js or a running server.
 
@@ -229,6 +241,7 @@ Recovery includes editable request templates, not responses, sessions, collectio
 | **Ctrl+Shift+T** | Reopen a recently closed saved request |
 | **Ctrl+L** | Focus the URL or gRPC endpoint |
 | **Ctrl+Enter** | Send a request or start a collection run |
+| **Ctrl+/** | Toggle comments on the current or selected lines in a JSON request body |
 | **Ctrl+S** | Save changes |
 | **Ctrl+F** / **Ctrl+Shift+I** | Search the response / show timings |
 | **Ctrl+B** | Show or hide the sidebar |

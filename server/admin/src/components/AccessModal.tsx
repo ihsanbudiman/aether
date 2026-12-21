@@ -15,11 +15,28 @@ interface Props {
   onExpired: (message: string) => Promise<void>;
 }
 
-const ROLE_OPTIONS: { value: RoleChoice; label: string }[] = [
-  { value: "", label: "No access" },
-  { value: "viewer", label: "Viewer" },
-  { value: "editor", label: "Editor" },
-];
+interface Row {
+  id: string;
+  name: string;
+  email?: string | null;
+  initial: RoleChoice;
+  defaultRole: Role;
+  lockedLabel?: string;
+}
+
+function membershipChoice(
+  state: AdminState,
+  workspaceId: string,
+  memberId: string,
+  defaultRole: Role,
+): RoleChoice {
+  const row = state.memberships.find(
+    membership =>
+      membership.workspace_id === workspaceId && membership.member_id === memberId,
+  );
+  if (!row) return "";
+  return row.role ?? defaultRole;
+}
 
 export function AccessModal({
   state,
@@ -31,27 +48,46 @@ export function AccessModal({
   onExpired,
 }: Props) {
   const isWorkspaceMode = Boolean(workspace);
-  const rows = useMemo(() => {
+  const rows = useMemo<Row[]>(() => {
     if (workspace) {
       return state.members
-        .filter(m => !m.disabled)
+        .filter(
+          m => !m.disabled || m.id === workspace.owner_id || m.is_server_admin,
+        )
         .map(m => {
-          const current =
-            state.memberships.find(
-              row => row.workspace_id === workspace.id && row.member_id === m.id,
-            )?.role ?? "";
-          return { id: m.id, name: m.name, initial: current as RoleChoice };
+          const isOwner = m.id === workspace.owner_id;
+          const lockedLabel = isOwner
+            ? "Owner · Editor"
+            : m.is_server_admin
+              ? "Server admin · Editor"
+              : undefined;
+          return {
+            id: m.id,
+            name: m.name,
+            email: m.email,
+            initial: membershipChoice(state, workspace.id, m.id, workspace.default_role),
+            defaultRole: workspace.default_role,
+            lockedLabel,
+          };
         });
     }
     if (member) {
       return state.workspaces
         .filter(w => !w.archived)
         .map(w => {
-          const current =
-            state.memberships.find(
-              row => row.workspace_id === w.id && row.member_id === member.id,
-            )?.role ?? "";
-          return { id: w.id, name: w.name, initial: current as RoleChoice };
+          const isOwner = w.owner_id === member.id;
+          const lockedLabel = member.is_server_admin
+            ? "Server admin · Editor"
+            : isOwner
+              ? "Owner · Editor"
+              : undefined;
+          return {
+            id: w.id,
+            name: w.name,
+            initial: membershipChoice(state, w.id, member.id, w.default_role),
+            defaultRole: w.default_role,
+            lockedLabel,
+          };
         });
     }
     return [];
@@ -66,6 +102,7 @@ export function AccessModal({
   const updates = useMemo<AccessUpdate[]>(() => {
     const list: AccessUpdate[] = [];
     for (const row of rows) {
+      if (row.lockedLabel) continue;
       const next = draft[row.id] ?? "";
       if (next !== row.initial) {
         list.push({
@@ -104,7 +141,7 @@ export function AccessModal({
   }
 
   const targetName = workspace?.name ?? member?.name ?? "";
-  const locked = Boolean(workspace?.archived || member?.disabled);
+  const formLocked = Boolean(workspace?.archived || member?.disabled);
 
   return (
     <Modal
@@ -119,7 +156,7 @@ export function AccessModal({
       onClose={onClose}
     >
       <form className="stack" onSubmit={handleSubmit}>
-        {locked && (
+        {formLocked && (
           <p className="callout callout-warn">
             {workspace?.archived
               ? "Restore this workspace before granting new access."
@@ -138,6 +175,11 @@ export function AccessModal({
             {rows.map(row => {
               const current = draft[row.id] ?? "";
               const changed = current !== row.initial;
+              const options: { value: RoleChoice; label: string }[] = [
+                { value: "", label: "No access" },
+                { value: "viewer", label: "Viewer" },
+                { value: "editor", label: "Editor" },
+              ];
               return (
                 <div
                   key={row.id}
@@ -145,26 +187,35 @@ export function AccessModal({
                   className={changed ? "access-row access-row-dirty" : "access-row"}
                 >
                   <div className="access-name">
-                    <span>{row.name}</span>
+                    <span>
+                      {row.name}
+                      {row.email ? <span className="muted-text"> · {row.email}</span> : null}
+                    </span>
                     {changed && <span className="pill pill-accent">Modified</span>}
                   </div>
-                  <div className="segmented" role="group" aria-label={`Role for ${row.name}`}>
-                    {ROLE_OPTIONS.map(opt => {
-                      const disabled = busy || (locked && opt.value !== "");
-                      return (
-                        <button
-                          key={opt.label}
-                          type="button"
-                          className={current === opt.value ? "seg-btn seg-active" : "seg-btn"}
-                          aria-pressed={current === opt.value}
-                          disabled={disabled}
-                          onClick={() => setDraft(prev => ({ ...prev, [row.id]: opt.value }))}
-                        >
-                          {opt.label}
-                        </button>
-                      );
-                    })}
-                  </div>
+                  {row.lockedLabel ? (
+                    <span className="pill">{row.lockedLabel}</span>
+                  ) : (
+                    <div className="segmented" role="group" aria-label={`Role for ${row.name}`}>
+                      {options.map(opt => {
+                        const disabled = busy || (formLocked && opt.value !== "");
+                        return (
+                          <button
+                            key={opt.value || "none"}
+                            type="button"
+                            className={current === opt.value ? "seg-btn seg-active" : "seg-btn"}
+                            aria-pressed={current === opt.value}
+                            disabled={disabled}
+                            onClick={() =>
+                              setDraft(prev => ({ ...prev, [row.id]: opt.value }))
+                            }
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               );
             })}
@@ -173,7 +224,7 @@ export function AccessModal({
 
         <p className="hint">
           Viewers can sync and inspect history. Editors can also push changes. Changes take effect
-          immediately on existing API keys.
+          immediately.
         </p>
 
         {error && (

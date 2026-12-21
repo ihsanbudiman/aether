@@ -34,7 +34,8 @@ export function ConfigurationPage({
   const [serverError, setServerError] = useState("");
 
   // Admin account credentials form
-  const [username, setUsername] = useState(server.username);
+  const [email, setEmail] = useState(server.email ?? "");
+  const [displayName, setDisplayName] = useState(server.display_name ?? server.username);
   const [currentPassword, setCurrentPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
@@ -77,11 +78,21 @@ export function ConfigurationPage({
   async function handleSaveAccount(event: FormEvent) {
     event.preventDefault();
     if (savingAccount) return;
-    const trimmedUser = username.trim();
-    const userChanged = trimmedUser !== server.username;
+    const trimmedEmail = email.trim();
+    const trimmedName = displayName.trim();
+    const emailChanged = trimmedEmail !== (server.email ?? "");
+    const nameChanged = trimmedName !== (server.display_name ?? server.username);
     const passwordChanged = newPassword.length > 0;
-    if (!userChanged && !passwordChanged) {
-      setAccountError("Change the username or enter a new password.");
+    if (!emailChanged && !nameChanged && !passwordChanged) {
+      setAccountError("Change the email, display name, or enter a new password.");
+      return;
+    }
+    if (emailChanged && !trimmedEmail) {
+      setAccountError("Enter a valid email address.");
+      return;
+    }
+    if (nameChanged && !trimmedName) {
+      setAccountError("Enter a display name.");
       return;
     }
     if (passwordChanged) {
@@ -100,7 +111,8 @@ export function ConfigurationPage({
     try {
       await api.updateAccount(csrf, {
         current_password: currentPassword,
-        username: userChanged ? trimmedUser : undefined,
+        email: emailChanged ? trimmedEmail : undefined,
+        name: nameChanged ? trimmedName : undefined,
         new_password: passwordChanged ? newPassword : undefined,
       });
       setCurrentPassword("");
@@ -238,8 +250,8 @@ export function ConfigurationPage({
               <CopyButton value={serverUrl} />
             </div>
             <p className="hint">
-              Teammates enter this URL and their personal API key in Aether Desktop →{" "}
-              <strong>Add workspace</strong>.
+              Teammates connect in Aether Desktop with this Server URL and their email and password
+              (or an API key issued on the API keys page).
             </p>
           </div>
 
@@ -262,23 +274,39 @@ export function ConfigurationPage({
       <section className="config-section">
         <div className="config-section-head">
           <h2>Admin account</h2>
-          <p>Update your administrator username or password. Changing the password signs out other browsers.</p>
+          <p>Update your administrator email, display name, or password. Changing the password signs out other browsers and desktop sessions.</p>
         </div>
 
         <form className="config-card stack" onSubmit={handleSaveAccount}>
           <div className="field-grid">
             <label className="field">
-              <span className="field-label">Username</span>
+              <span className="field-label">Email</span>
+              <input
+                type="email"
+                required
+                maxLength={254}
+                autoComplete="email"
+                disabled={savingAccount}
+                value={email}
+                onChange={event => setEmail(event.target.value)}
+                placeholder="admin@example.com"
+              />
+            </label>
+            <label className="field">
+              <span className="field-label">Display name</span>
               <input
                 type="text"
                 required
                 maxLength={128}
-                autoComplete="username"
+                autoComplete="name"
                 disabled={savingAccount}
-                value={username}
-                onChange={event => setUsername(event.target.value)}
+                value={displayName}
+                onChange={event => setDisplayName(event.target.value)}
               />
             </label>
+          </div>
+
+          <div className="field-grid">
             <label className="field">
               <span className="field-label">Current password</span>
               <input
@@ -291,6 +319,7 @@ export function ConfigurationPage({
                 placeholder="Required to save changes"
               />
             </label>
+            <div />
           </div>
 
           <div className="field-grid">
@@ -331,7 +360,9 @@ export function ConfigurationPage({
               disabled={
                 savingAccount ||
                 !currentPassword ||
-                (username.trim() === server.username && !newPassword)
+                (email.trim() === (server.email ?? "") &&
+                  displayName.trim() === (server.display_name ?? server.username) &&
+                  !newPassword)
               }
             >
               {savingAccount ? "Saving…" : "Update account"}
@@ -481,7 +512,7 @@ export function ConfigurationPage({
         >
           <form className="stack" onSubmit={handleEnable2fa}>
             <div className="qr-box">
-              <QrCode secret={mfaModal.secret} accountLabel={`${server.username}@${location.host}`} />
+              <QrCode secret={mfaModal.secret} accountLabel={`${server.email || server.username}@${location.host}`} />
             </div>
             <div className="copy-field">
               <span className="field-label">Manual setup key</span>

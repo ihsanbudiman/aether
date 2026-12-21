@@ -58,6 +58,20 @@ pub(crate) fn verb(method: &str) -> El {
     )
 }
 
+/// Width of the left-aligned method column in the tree and history lists, so
+/// request names line up whatever the method.
+const METHOD_WIDTH: f32 = 40.;
+
+/// The tree's short form of a method, as Postman shows it; the full name
+/// stays in the tooltip.
+fn short_method(method: &str) -> &str {
+    match method {
+        "DELETE" => "DEL",
+        "OPTIONS" => "OPT",
+        other => other,
+    }
+}
+
 fn method_of(request: &model::Request) -> String {
     let method = request.method.trim();
     if method.is_empty() {
@@ -562,13 +576,17 @@ pub fn tabs(s: &State, overlays: &mut Vec<El>) -> El {
                 })
                 .children(strip),
         )
+        // Tabs cut by the strip's edges fade out instead of leaving a stray
+        // close button against the arrows, and the thin bar only shows while
+        // scrolling or hovering so it never sits over the tab labels.
+        .scroll_edge_fade(24.)
+        .scroll_margin(24.)
         .scroll_bar_styled(
             ScrollBarStyle::native(rgb(FOCUS), rgb(MUT))
                 .horizontal()
                 .inside()
                 .width(3.)
-                .hover_width(5.)
-                .always_visible(),
+                .hover_width(5.),
         );
 
     let overflow = s.tab_bar_width > 0. && s.tab_content_width > s.tab_bar_width - NEW_WIDTH;
@@ -576,8 +594,18 @@ pub fn tabs(s: &State, overlays: &mut Vec<El>) -> El {
         pressable(
             row()
                 .center()
-                .size(26., 32.)
+                .size(26., TAB_HEIGHT - 1.)
                 .key(glyph)
+                // Divide the arrows from the scrolling tabs beside them.
+                .border_sides(
+                    if direction < 0. {
+                        [0., 1., 0., 0.]
+                    } else {
+                        [0., 0., 0., 1.]
+                    },
+                    rgb(EDGE),
+                )
+                .border_layout()
                 .hover_fill(rgb(HOVER))
                 .child(icon(glyph, 16., INK)),
             label,
@@ -788,7 +816,7 @@ fn workspace_menu(s: &State, overlays: &mut Vec<El>, wide: bool, system_dark: bo
             if id == s.workspace_id() && s.link().is_some_and(|l| l.queue.conflict_count() > 0) {
                 s.show_connections();
             } else {
-                s.switch_workspace(&id);
+                s.open_workspace_row(&id);
             }
         }));
     }
@@ -827,13 +855,36 @@ fn workspace_menu(s: &State, overlays: &mut Vec<El>, wide: bool, system_dark: bo
                 tx.instant();
                 s.show_connections();
             }),
-        )
-        .item(
-            MenuItem::new("Change history…").on_select_tx(|s: &mut State, tx| {
+        );
+    if !s.account_rows().is_empty() {
+        menu = menu
+            .item(
+                MenuItem::new("New shared collection…").on_select_tx(|s: &mut State, tx| {
+                    tx.instant();
+                    s.open_create_collection_dialog(None);
+                }),
+            )
+            .item(
+                MenuItem::new("Change server password…").on_select_tx(|s: &mut State, tx| {
+                    tx.instant();
+                    s.change_server_password();
+                }),
+            );
+    }
+    if s.link().is_some_and(|link| link.is_admin) {
+        menu = menu.item(
+            MenuItem::new("Collection access…").on_select_tx(|s: &mut State, tx| {
                 tx.instant();
-                s.show_changes();
+                s.open_access_for_active();
             }),
         );
+    }
+    menu = menu.item(
+        MenuItem::new("Change history…").on_select_tx(|s: &mut State, tx| {
+            tx.instant();
+            s.show_changes();
+        }),
+    );
     menu = menu.separator().group_label("Appearance");
     for (choice, title) in Appearance::CHOICES {
         let title = match choice {
@@ -1228,10 +1279,12 @@ fn saved_row(
     };
     let method = method_of(request);
     item = item.child(disclosure).child(
-        row()
-            .min_w(28.)
-            .justify_end()
-            .child(verb(&method).max_w(48.).truncate().help(&method)),
+        row().w(METHOD_WIDTH).child(
+            verb(short_method(&method))
+                .max_w(METHOD_WIDTH)
+                .truncate()
+                .help(&method),
+        ),
     );
     if let Some(field) = rename_field(s, &target, false) {
         return item.child(field);
@@ -1618,7 +1671,8 @@ fn collections_tree(s: &State) -> El {
         );
     }
 
-    col().mx(5.).children(rows).child(el().h(5.))
+    // Leave room under the last row so it clears the window's rounded corner.
+    col().mx(5.).children(rows).child(el().h(16.))
 }
 
 fn status_color(status: &str) -> Tone {
@@ -1695,7 +1749,8 @@ fn history_list(s: &State) -> El {
                 )
                 .virtual_overscan(1., 0.65),
         )
-        .child(el().h(5.))
+        // Match the tree: leave room under the last row for the window corner.
+        .child(el().h(16.))
 }
 
 fn history_row(s: &State, index: usize) -> El {
@@ -1725,11 +1780,11 @@ fn history_row(s: &State, index: usize) -> El {
             .radius(5.)
             .key(format!("history-{index}"))
             .child(
-                row().w(41.).justify_end().child(
-                    verb(&entry.method)
-                        .max_w(41.)
+                row().w(METHOD_WIDTH).child(
+                    verb(short_method(entry.method.trim()))
+                        .max_w(METHOD_WIDTH)
                         .truncate()
-                        .help_when_truncated(&entry.method),
+                        .help(&entry.method),
                 ),
             )
             .child(
@@ -1848,7 +1903,14 @@ pub fn sidebar(s: &State) -> El {
 
     // Rebuild the lightweight row index even during a resize. Background
     // completions can replace the example list or insert history at any time.
-    let viewport = col().grow(1.).min_h(0.).scroll(Default::default());
+    // Rows fade at the top and bottom instead of being cut hard against the
+    // window edge, and revealed rows stop clear of the fade.
+    let viewport = col()
+        .grow(1.)
+        .min_h(0.)
+        .scroll(Default::default())
+        .scroll_edge_fade(20.)
+        .scroll_margin(20.);
     let body = if s.history {
         viewport.key("history-list").child(history_list(s))
     } else {

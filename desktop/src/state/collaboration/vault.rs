@@ -18,6 +18,7 @@ pub(super) trait Keyring {
     fn delete(&self, id: &str) -> Result<(), String>;
 }
 
+#[cfg_attr(test, allow(dead_code))]
 struct System;
 
 impl Keyring for System {
@@ -106,6 +107,34 @@ impl Vault {
         Ok(())
     }
 
+    pub fn swap(
+        &mut self,
+        ring: &dyn Keyring,
+        account: &str,
+        key: &str,
+    ) -> Result<Option<String>, String> {
+        self.retry();
+        let keys = self.load(ring)?;
+        let shared_previous = keys.get(account).cloned();
+        // Only consult the legacy per-account entry when the shared item lacks the account.
+        // If that read fails, keep the entry: deleting a key we could not read would lose it.
+        let legacy = shared_previous.is_none().then(|| ring.find(account));
+        let legacy_unreadable = matches!(legacy, Some(Err(_)));
+        let previous = shared_previous
+            .clone()
+            .or_else(|| legacy.and_then(|found| found.ok().flatten()));
+        if shared_previous.as_deref() == Some(key) {
+            return Ok(previous);
+        }
+        let mut next = keys.clone();
+        next.insert(account.to_owned(), key.to_owned());
+        self.save(ring, next)?;
+        if !legacy_unreadable {
+            let _ = ring.delete(account);
+        }
+        Ok(previous)
+    }
+
     pub fn remove(&mut self, ring: &dyn Keyring, account: &str) -> Result<(), String> {
         self.retry();
         let keys = self.load(ring)?;
@@ -115,6 +144,43 @@ impl Vault {
             self.save(ring, next)?;
         }
         ring.delete(account)
+    }
+
+    pub fn remove_if(
+        &mut self,
+        ring: &dyn Keyring,
+        account: &str,
+        key: &str,
+    ) -> Result<(), String> {
+        self.retry();
+        let keys = self.load(ring)?;
+        if keys.get(account).is_none_or(|current| current != key) {
+            return Ok(());
+        }
+        let mut next = keys.clone();
+        next.remove(account);
+        // Leave any legacy per-account entry alone: `swap` only keeps one when it could not
+        // read it, and that entry is then the user's previous key, not the token removed here.
+        self.save(ring, next)
+    }
+
+    pub fn replace_if(
+        &mut self,
+        ring: &dyn Keyring,
+        account: &str,
+        from: &str,
+        to: &str,
+    ) -> Result<(), String> {
+        self.retry();
+        let keys = self.load(ring)?;
+        if keys.get(account).is_none_or(|current| current != from) {
+            return Ok(());
+        }
+        let mut next = keys.clone();
+        next.insert(account.to_owned(), to.to_owned());
+        self.save(ring, next)?;
+        let _ = ring.delete(account);
+        Ok(())
     }
 
     pub fn retry(&mut self) {
@@ -135,19 +201,82 @@ fn with<T>(job: impl FnOnce(&mut Vault) -> T) -> T {
     job(&mut vault)
 }
 
+/// The system keyring in the app. Test builds use a process-local map instead,
+/// so `cargo test` never reads or writes the developer's real keyring item
+/// (on macOS that would ask for the login password for the installed app's
+/// `server:keys` item).
+#[cfg(not(test))]
+fn ring() -> &'static dyn Keyring {
+    &System
+}
+
+#[cfg(test)]
+fn ring() -> &'static dyn Keyring {
+    static RING: MemoryRing = MemoryRing(Mutex::new(BTreeMap::new()));
+    &RING
+}
+
+#[cfg(test)]
+struct MemoryRing(Mutex<BTreeMap<String, String>>);
+
+#[cfg(test)]
+impl Keyring for MemoryRing {
+    fn find(&self, id: &str) -> Result<Option<String>, String> {
+        Ok(self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(id)
+            .cloned())
+    }
+    fn set(&self, id: &str, value: &str) -> Result<(), String> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id.to_owned(), value.to_owned());
+        Ok(())
+    }
+    fn delete(&self, id: &str) -> Result<(), String> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(id);
+        Ok(())
+    }
+}
+
 pub(super) fn get(account: &str) -> Result<String, String> {
     if cfg!(windows) {
         return Err("Enter the API key again in Connect server.".into());
     }
-    with(|v| v.get(&System, account))
+    with(|v| v.get(ring(), account))
 }
 
 pub(super) fn set(account: &str, key: &str) -> Result<(), String> {
-    with(|v| v.set(&System, account, key))
+    with(|v| v.set(ring(), account, key))
+}
+
+pub(super) fn swap(account: &str, key: &str) -> Result<Option<String>, String> {
+    with(|v| v.swap(ring(), account, key))
+}
+
+#[cfg(test)]
+pub(super) fn put_in_ring_for_test(account: &str, key: &str) {
+    let raw = serde_json::to_string(&BTreeMap::from([(account.to_owned(), key.to_owned())]))
+        .expect("encode test ring");
+    ring().set(ITEM, &raw).expect("write test ring");
 }
 
 pub(super) fn remove(account: &str) -> Result<(), String> {
-    with(|v| v.remove(&System, account))
+    with(|v| v.remove(ring(), account))
+}
+
+pub(super) fn remove_if(account: &str, key: &str) -> Result<(), String> {
+    with(|v| v.remove_if(ring(), account, key))
+}
+
+pub(super) fn replace_if(account: &str, from: &str, to: &str) -> Result<(), String> {
+    with(|v| v.replace_if(ring(), account, from, to))
 }
 
 /// Never blocks: a background job may be holding the lock over a prompt.
@@ -259,5 +388,114 @@ mod tests {
         let mut launch = Vault::new();
         assert!(launch.get(&ring, "server:a").is_err());
         assert_eq!(launch.get(&ring, "server:b").unwrap(), "key-b");
+    }
+
+    #[test]
+    fn remove_if_only_forgets_the_exact_token() {
+        let ring = Fake::default();
+        let mut vault = Vault::new();
+        vault.set(&ring, "server:a", "old-token").unwrap();
+        vault.set(&ring, "server:a", "new-token").unwrap();
+        vault.remove_if(&ring, "server:a", "old-token").unwrap();
+        assert_eq!(vault.get(&ring, "server:a").unwrap(), "new-token");
+        vault.remove_if(&ring, "server:a", "new-token").unwrap();
+        assert!(Vault::new().get(&ring, "server:a").is_err());
+    }
+
+    #[test]
+    fn swap_returns_the_previous_token_atomically() {
+        let ring = Fake::default();
+        let mut vault = Vault::new();
+        vault.set(&ring, "server:a", "old-token").unwrap();
+        assert_eq!(
+            vault.swap(&ring, "server:a", "new-token").unwrap(),
+            Some("old-token".into())
+        );
+        assert_eq!(vault.get(&ring, "server:a").unwrap(), "new-token");
+        assert_eq!(
+            vault.swap(&ring, "server:a", "newer-token").unwrap(),
+            Some("new-token".into())
+        );
+        assert_eq!(vault.swap(&ring, "server:b", "b-token").unwrap(), None);
+    }
+
+    #[test]
+    fn swap_falls_back_to_the_legacy_per_account_entry_in_memory_ring() {
+        let ring = MemoryRing(Mutex::new(BTreeMap::new()));
+        let account = "server:legacy";
+        ring.set(account, "legacy-token").unwrap();
+        let mut vault = Vault::new();
+        assert_eq!(
+            vault.swap(&ring, account, "new-token").unwrap(),
+            Some("legacy-token".into())
+        );
+        assert!(ring.find(account).unwrap().is_none());
+        assert_eq!(vault.get(&ring, account).unwrap(), "new-token");
+    }
+
+    #[test]
+    fn swap_keeps_a_legacy_entry_it_could_not_read() {
+        /// Reads of the shared item succeed; reads of the legacy per-account entry fail.
+        struct LegacyRefused(Fake);
+        impl Keyring for LegacyRefused {
+            fn find(&self, id: &str) -> Result<Option<String>, String> {
+                if id == ITEM {
+                    self.0.find(id)
+                } else {
+                    Err("cancelled".into())
+                }
+            }
+            fn set(&self, id: &str, value: &str) -> Result<(), String> {
+                self.0.set(id, value)
+            }
+            fn delete(&self, id: &str) -> Result<(), String> {
+                self.0.delete(id)
+            }
+        }
+        let ring = LegacyRefused(Fake::default());
+        ring.0
+            .items
+            .borrow_mut()
+            .insert("server:legacy".into(), "legacy-token".into());
+        let mut vault = Vault::new();
+        assert_eq!(
+            vault.swap(&ring, "server:legacy", "new-token").unwrap(),
+            None
+        );
+        assert_eq!(
+            ring.0
+                .items
+                .borrow()
+                .get("server:legacy")
+                .map(String::as_str),
+            Some("legacy-token"),
+            "an unreadable legacy entry must not be deleted"
+        );
+        // Cleaning up the abandoned token after a cancelled sign-in keeps it too.
+        vault
+            .remove_if(&ring, "server:legacy", "new-token")
+            .unwrap();
+        assert_eq!(
+            ring.0.items.borrow().get("server:legacy").cloned(),
+            Some("legacy-token".to_owned())
+        );
+    }
+
+    #[test]
+    fn replace_if_only_restores_when_the_entry_holds_the_stale_token() {
+        let ring = Fake::default();
+        let mut vault = Vault::new();
+        vault.set(&ring, "server:a", "saved-token").unwrap();
+        vault.set(&ring, "server:a", "stale-token").unwrap();
+        vault
+            .replace_if(&ring, "server:a", "stale-token", "saved-token")
+            .unwrap();
+        assert_eq!(vault.get(&ring, "server:a").unwrap(), "saved-token");
+
+        vault.set(&ring, "server:a", "newer-token").unwrap();
+        vault
+            .replace_if(&ring, "server:a", "stale-token", "saved-token")
+            .unwrap();
+        assert_eq!(vault.get(&ring, "server:a").unwrap(), "newer-token");
     }
 }

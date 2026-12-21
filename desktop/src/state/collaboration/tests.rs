@@ -6,6 +6,24 @@ use model::Request;
 use shared::{Role, Snapshot, VersionedItem};
 use sync_client::Queue;
 
+pub(crate) fn isolated_data_dir() -> bool {
+    const ROOT: &str = "AETHER_TEST_COLLAB_DATA_ROOT";
+    if let Some(root) = std::env::var_os(ROOT) {
+        assert_eq!(storage::data_dir().unwrap(), std::path::Path::new(&root));
+        return true;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg(std::thread::current().name().unwrap())
+        .env(ROOT, dir.path())
+        .env("RUNE_API_DATA_DIR", dir.path())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    false
+}
+
 pub(crate) fn state(role: Role) -> (tempfile::TempDir, State) {
     state_at(role, "https://test.invalid")
 }
@@ -41,9 +59,12 @@ fn state_at(role: Role, origin: &str) -> (tempfile::TempDir, State) {
         instance_id: model::id(),
         member_id: model::id(),
         member_name: "Member".into(),
+        member_email: String::new(),
         workspace_id: model::id(),
         name: "Team".into(),
         role,
+        default_role: Role::Viewer,
+        is_admin: false,
         queue: Queue::from_snapshot(Snapshot { revision: 2, items }).unwrap(),
         unreviewed: Default::default(),
         last_sync: 1,
@@ -435,9 +456,15 @@ fn legacy_link_json_with_review_field_upgrades() {
     let mut value = serde_json::to_value(&link).unwrap();
     let object = value.as_object_mut().unwrap();
     object.remove("member_name");
+    object.remove("member_email");
+    object.remove("is_admin");
+    object.remove("default_role");
     object.insert("review".into(), serde_json::json!(["req-1", "folder-1"]));
     let decoded = Link::decode(&value.to_string()).unwrap();
     assert_eq!(decoded.member_name, "");
+    assert_eq!(decoded.member_email, "");
+    assert!(!decoded.is_admin);
+    assert_eq!(decoded.default_role, Role::Viewer);
     assert_eq!(decoded.workspace_id, link.workspace_id);
     assert_eq!(decoded.role, Role::Editor);
     s.worker.take().unwrap().close();
@@ -811,7 +838,7 @@ fn a_late_reply_cannot_discard_a_new_save_or_unlock_another_workspace() {
     let generation = stale.generation.clone();
     s.edit(|r| r.name = "New name".into());
     s.save();
-    s.sync_finished(s.workspace.clone(), true, &generation, Ok(stale));
+    s.sync_finished(s.workspace.clone(), true, &generation, Ok((stale, None)));
     assert_eq!(s.link().unwrap().queue.pending(), 1);
     assert_eq!(s.ws.requests[0].name, "New name");
     s.worker.take().unwrap().close();
@@ -1777,3 +1804,533 @@ fn workspace_rows_disambiguates_duplicate_links_with_member_name() {
 
 mod interaction;
 mod loopback;
+
+#[test]
+fn server_accounts_persist_without_tokens_or_passwords() {
+    let dir = tempfile::tempdir().unwrap();
+    let account = super::backend::ServerAccount {
+        origin: "https://team.example".into(),
+        instance_id: model::id(),
+        server_name: "Team".into(),
+        member_id: model::id(),
+        member_name: "Mira".into(),
+        member_email: "mira@example.com".into(),
+        is_server_admin: false,
+        must_change_password: false,
+        session: false,
+        announced: Vec::new(),
+    };
+    super::backend::save_accounts_in(dir.path(), std::slice::from_ref(&account)).unwrap();
+    let raw = std::fs::read_to_string(dir.path().join("servers.json")).unwrap();
+    assert!(raw.contains("mira@example.com"));
+    for forbidden in ["token", "password_hash", "\"password\"", "secret", "Bearer"] {
+        assert!(!raw.contains(forbidden), "{forbidden} in {raw}");
+    }
+    let loaded = super::backend::load_accounts_in(dir.path());
+    assert_eq!(loaded, vec![account]);
+}
+
+#[test]
+fn invited_collections_appear_in_workspace_rows_until_linked() {
+    let (_root, mut s) = state(Role::Editor);
+    let link = s.link().unwrap().clone();
+    let account_key = link.account();
+    let account = super::backend::ServerAccount {
+        origin: link.origin.clone(),
+        instance_id: link.instance_id.clone(),
+        server_name: "Team".into(),
+        member_id: link.member_id.clone(),
+        member_name: "Mira".into(),
+        member_email: "mira@example.com".into(),
+        is_server_admin: false,
+        must_change_password: false,
+        session: false,
+        announced: Vec::new(),
+    };
+    let invited_id = model::id();
+    let assignment = shared::Assignment {
+        id: invited_id.clone(),
+        name: "Payments".into(),
+        role: Role::Viewer,
+        revision: 0,
+        default_role: Role::Viewer,
+        is_admin: false,
+        owner_id: None,
+    };
+    s.team.accounts.insert(account_key.clone(), account);
+    s.team
+        .available
+        .insert(account_key.clone(), vec![assignment.clone()]);
+    let remote_row = format!("remote|{account_key}|{invited_id}");
+    assert!(
+        s.workspace_rows()
+            .iter()
+            .any(|(_, title, id)| id == &remote_row
+                && title.contains("Payments")
+                && title.contains("Invited"))
+    );
+
+    s.team
+        .accounts
+        .get_mut(&account_key)
+        .unwrap()
+        .is_server_admin = true;
+    s.team.available.get_mut(&account_key).unwrap()[0].owner_id = Some(model::id());
+    assert!(
+        s.workspace_rows()
+            .iter()
+            .any(|(_, title, id)| id == &remote_row && title.contains("Admin access"))
+    );
+    s.team.available.get_mut(&account_key).unwrap()[0].owner_id =
+        Some(s.team.accounts[&account_key].member_id.clone());
+    assert!(
+        s.workspace_rows()
+            .iter()
+            .any(|(_, title, id)| id == &remote_row && title.contains("Owner"))
+    );
+    s.team
+        .accounts
+        .get_mut(&account_key)
+        .unwrap()
+        .is_server_admin = false;
+
+    let mut linked = link.clone();
+    linked.workspace_id = invited_id.clone();
+    s.team.opened("linked-copy", Some(linked));
+    assert!(
+        !s.workspace_rows()
+            .iter()
+            .any(|(_, _, id)| id == &remote_row)
+    );
+    s.worker.take().unwrap().close();
+}
+
+#[test]
+fn collection_access_dialog_opens_only_for_collection_admins() {
+    let (_root, mut s) = state(Role::Editor);
+    let link = s.link().unwrap().clone();
+    let account_key = link.account();
+    s.team.keys.insert(account_key.clone(), "synthetic".into());
+    s.open_access_dialog(&account_key, &link.workspace_id, &link.name);
+    assert_eq!(s.dialog, Dialog::None);
+    assert!(
+        s.notice
+            .contains("Only the collection owner or server admin")
+    );
+
+    s.team.links.get_mut(&s.workspace).unwrap().is_admin = true;
+    s.open_access_dialog(&account_key, &link.workspace_id, &link.name);
+    assert_eq!(s.dialog, Dialog::TeamAccess);
+    assert_eq!(
+        s.team.access_target.as_ref().map(|t| t.1.clone()),
+        Some(link.workspace_id.clone())
+    );
+    while let Some(job) = s.team.jobs.pop() {
+        let _ = job.join();
+    }
+    s.worker.take().unwrap().close();
+}
+
+#[test]
+fn settings_account_lists_connected_accounts_and_opens_password_dialog() {
+    let (_root, mut s) = state(Role::Editor);
+    let link = s.link().unwrap().clone();
+    let account = super::backend::ServerAccount {
+        origin: link.origin.clone(),
+        instance_id: link.instance_id.clone(),
+        server_name: "North".into(),
+        member_id: link.member_id.clone(),
+        member_name: "Member".into(),
+        member_email: "member@example.com".into(),
+        is_server_admin: false,
+        must_change_password: false,
+        session: false,
+        announced: Vec::new(),
+    };
+    let key = account.account_key();
+    s.team.accounts.insert(key.clone(), account);
+    s.settings();
+    s.settings_page = crate::settings::Page::Account;
+    let mut rt = crate::settings::test_runtime(s, (760., 540.));
+    rt.click_by_role("button", "Change password…");
+    rt.update(|s, _| {
+        assert_eq!(s.dialog, Dialog::TeamPassword);
+        assert_eq!(s.team.password_account.as_deref(), Some(key.as_str()));
+    });
+    rt.state.worker.take().unwrap().close();
+}
+
+#[test]
+fn self_service_key_dialog_keeps_the_shown_token_only_in_dialog_state() {
+    let (_root, mut s) = state(Role::Editor);
+    let link = s.link().unwrap().clone();
+    let account = super::backend::ServerAccount {
+        origin: link.origin.clone(),
+        instance_id: link.instance_id.clone(),
+        server_name: "North".into(),
+        member_id: link.member_id.clone(),
+        member_name: "Member".into(),
+        member_email: "member@example.com".into(),
+        is_server_admin: false,
+        must_change_password: false,
+        session: false,
+        announced: Vec::new(),
+    };
+    let key = account.account_key();
+    s.team.accounts.insert(key.clone(), account);
+    s.open_create_key_dialog(&key);
+    assert_eq!(s.dialog, Dialog::TeamCreateKey);
+    let token = format!("{}.{}", model::id(), "x".repeat(43));
+    s.team.created_key = Some(shared::CreatedKey {
+        key: token.clone(),
+        id: model::id(),
+        label: Some("Laptop".into()),
+        expires_at: None,
+        created_at: Some(1),
+    });
+    let encoded = serde_json::to_string(&s.team.account_keys).unwrap();
+    assert!(!encoded.contains(&token));
+    s.dismiss();
+    assert!(s.team.created_key.is_none());
+    s.worker.take().unwrap().close();
+}
+
+#[test]
+fn inactive_locked_link_does_not_stop_account_polling_for_invites() {
+    let (_root, mut s) = state(Role::Editor);
+    let link = s.link().unwrap().clone();
+    let account_key = link.account();
+    let account = super::backend::ServerAccount {
+        origin: link.origin.clone(),
+        instance_id: link.instance_id.clone(),
+        server_name: "North".into(),
+        member_id: link.member_id.clone(),
+        member_name: "Member".into(),
+        member_email: "member@example.com".into(),
+        is_server_admin: false,
+        must_change_password: false,
+        session: true,
+        announced: Vec::new(),
+    };
+    s.team.accounts.insert(account_key.clone(), account);
+    assert!(!s.team.account_due(Instant::now()).contains(&account_key));
+    s.team.links.get_mut(&s.workspace).unwrap().locked = true;
+    assert!(s.team.account_due(Instant::now()).contains(&account_key));
+    s.worker.take().unwrap().close();
+}
+
+#[test]
+fn announced_available_collections_persist_and_server_admin_is_not_spammed() {
+    if !isolated_data_dir() {
+        return;
+    }
+    let (_root, mut s) = state(Role::Editor);
+    let link = s.link().unwrap().clone();
+    let account_key = link.account();
+    let account = super::backend::ServerAccount {
+        origin: link.origin.clone(),
+        instance_id: link.instance_id.clone(),
+        server_name: "North".into(),
+        member_id: link.member_id.clone(),
+        member_name: "Member".into(),
+        member_email: "member@example.com".into(),
+        is_server_admin: false,
+        must_change_password: false,
+        session: true,
+        announced: Vec::new(),
+    };
+    s.team.accounts.insert(account_key.clone(), account);
+    let workspace_id = model::id();
+    let memberships = shared::Memberships {
+        member_id: link.member_id.clone(),
+        member_name: "Member".into(),
+        member_email: "member@example.com".into(),
+        is_server_admin: false,
+        must_change_password: false,
+        workspaces: vec![shared::Assignment {
+            id: workspace_id.clone(),
+            name: "Invited".into(),
+            role: Role::Viewer,
+            revision: 0,
+            default_role: Role::Viewer,
+            is_admin: false,
+            owner_id: Some(model::id()),
+        }],
+    };
+    s.apply_memberships(&account_key, &memberships, true);
+    assert!(
+        s.notice
+            .contains("New shared collection available: Invited")
+    );
+    assert!(
+        s.team.accounts[&account_key]
+            .announced
+            .contains(&workspace_id)
+    );
+    while let Some(job) = s.team.jobs.pop() {
+        let _ = job.join();
+    }
+    let saved = super::backend::load_accounts_in(&storage::data_dir().unwrap());
+    assert!(
+        saved
+            .iter()
+            .any(|a| a.account_key() == account_key && a.announced.contains(&workspace_id))
+    );
+
+    // Relaunch: the same collection is already announced and must not notify again.
+    s.team.available.remove(&account_key);
+    s.notice.clear();
+    s.apply_memberships(&account_key, &memberships, true);
+    assert!(!s.notice.contains("New shared collection available"));
+
+    // Prune announced ids no longer returned by the server.
+    let stale_id = model::id();
+    s.team
+        .accounts
+        .get_mut(&account_key)
+        .unwrap()
+        .announced
+        .push(stale_id.clone());
+    s.apply_memberships(&account_key, &memberships, true);
+    assert_eq!(
+        s.team.accounts[&account_key].announced,
+        vec![workspace_id.clone()]
+    );
+    assert!(!s.team.accounts[&account_key].announced.contains(&stale_id));
+    while let Some(job) = s.team.jobs.pop() {
+        let _ = job.join();
+    }
+
+    // Server admins have implicit access to every collection; never spam them.
+    let admin = super::backend::ServerAccount {
+        origin: link.origin.clone(),
+        instance_id: link.instance_id.clone(),
+        server_name: "North".into(),
+        member_id: model::id(),
+        member_name: "Admin".into(),
+        member_email: "admin@example.com".into(),
+        is_server_admin: true,
+        must_change_password: false,
+        session: true,
+        announced: Vec::new(),
+    };
+    let admin_key = admin.account_key();
+    s.team.accounts.insert(admin_key.clone(), admin);
+    let admin_memberships = shared::Memberships {
+        member_id: s.team.accounts[&admin_key].member_id.clone(),
+        member_name: "Admin".into(),
+        member_email: "admin@example.com".into(),
+        is_server_admin: true,
+        must_change_password: false,
+        workspaces: vec![shared::Assignment {
+            id: model::id(),
+            name: "Other user's collection".into(),
+            role: Role::Editor,
+            revision: 0,
+            default_role: Role::Viewer,
+            is_admin: true,
+            owner_id: Some(model::id()),
+        }],
+    };
+    s.notice.clear();
+    s.apply_memberships(&admin_key, &admin_memberships, true);
+    assert!(!s.notice.contains("New shared collection available"));
+    while let Some(job) = s.team.jobs.pop() {
+        let _ = job.join();
+    }
+    s.worker.take().unwrap().close();
+}
+
+#[test]
+fn change_server_password_uses_settings_picker_when_multiple_servers_are_connected() {
+    let (_root, mut s) = state(Role::Editor);
+    let link = s.link().unwrap().clone();
+    let first = super::backend::ServerAccount {
+        origin: link.origin.clone(),
+        instance_id: link.instance_id.clone(),
+        server_name: "North".into(),
+        member_id: link.member_id.clone(),
+        member_name: "Member".into(),
+        member_email: "member@example.com".into(),
+        is_server_admin: false,
+        must_change_password: false,
+        session: true,
+        announced: Vec::new(),
+    };
+    let first_key = first.account_key();
+    s.team.accounts.insert(first_key.clone(), first);
+    s.change_server_password();
+    assert_eq!(s.dialog, Dialog::TeamPassword);
+    assert_eq!(s.team.password_account.as_deref(), Some(first_key.as_str()));
+    s.dismiss();
+
+    let second = super::backend::ServerAccount {
+        origin: "https://second.example".into(),
+        instance_id: model::id(),
+        server_name: "South".into(),
+        member_id: model::id(),
+        member_name: "Other".into(),
+        member_email: "other@example.com".into(),
+        is_server_admin: false,
+        must_change_password: false,
+        session: true,
+        announced: Vec::new(),
+    };
+    s.team.accounts.insert(second.account_key(), second);
+    s.change_server_password();
+    assert_eq!(s.dialog, Dialog::Settings);
+    assert_eq!(s.settings_page, crate::settings::Page::Account);
+    s.worker.take().unwrap().close();
+}
+
+#[test]
+fn settings_account_marks_this_device_session_without_revoke() {
+    let (_root, mut s) = state(Role::Editor);
+    let link = s.link().unwrap().clone();
+    let account = super::backend::ServerAccount {
+        origin: link.origin.clone(),
+        instance_id: link.instance_id.clone(),
+        server_name: "North".into(),
+        member_id: link.member_id.clone(),
+        member_name: "Member".into(),
+        member_email: "member@example.com".into(),
+        is_server_admin: false,
+        must_change_password: false,
+        session: true,
+        announced: Vec::new(),
+    };
+    let account_key = account.account_key();
+    let session_id = model::id();
+    s.team.accounts.insert(account_key.clone(), account);
+    s.team.keys.insert(
+        account_key.clone(),
+        format!("{session_id}.{}", "a".repeat(43)),
+    );
+    s.team.account_keys.insert(
+        account_key.clone(),
+        vec![shared::AccountKey {
+            id: session_id.clone(),
+            label: Some("Desktop".into()),
+            created_at: None,
+            expires_at: None,
+            last_used_at: None,
+            revoked: false,
+            kind: "session".into(),
+            current: true,
+        }],
+    );
+    s.settings();
+    s.settings_page = crate::settings::Page::Account;
+    let mut rt = crate::settings::test_runtime(s, (760., 540.));
+    assert!(rt.find_all_by_role("button", "Revoke").is_empty());
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("settings-content-Account"))
+    );
+    rt.state.worker.take().unwrap().close();
+}
+
+#[test]
+fn settings_account_marks_current_manual_api_key_without_revoke() {
+    let (_root, mut s) = state(Role::Editor);
+    let link = s.link().unwrap().clone();
+    let account = super::backend::ServerAccount {
+        origin: link.origin.clone(),
+        instance_id: link.instance_id.clone(),
+        server_name: "North".into(),
+        member_id: link.member_id.clone(),
+        member_name: "Member".into(),
+        member_email: "member@example.com".into(),
+        is_server_admin: false,
+        must_change_password: false,
+        session: false,
+        announced: Vec::new(),
+    };
+    let account_key = account.account_key();
+    let key_id = model::id();
+    s.team.accounts.insert(account_key.clone(), account);
+    s.team
+        .keys
+        .insert(account_key.clone(), format!("{key_id}.{}", "b".repeat(43)));
+    s.team.account_keys.insert(
+        account_key,
+        vec![shared::AccountKey {
+            id: key_id,
+            label: Some("Laptop".into()),
+            created_at: None,
+            expires_at: None,
+            last_used_at: None,
+            revoked: false,
+            kind: "api_key".into(),
+            current: true,
+        }],
+    );
+    s.settings();
+    s.settings_page = crate::settings::Page::Account;
+    let mut rt = crate::settings::test_runtime(s, (760., 540.));
+    assert!(rt.find_all_by_role("button", "Revoke").is_empty());
+    rt.state.worker.take().unwrap().close();
+}
+
+#[test]
+fn forced_password_change_panel_shows_otp_field() {
+    let (_root, mut s) = state(Role::Editor);
+    let link = s.link().unwrap().clone();
+    let selection = super::backend::Selection {
+        origin: link.origin.clone(),
+        key: format!("{}.{}", model::id(), "a".repeat(43)),
+        instance_id: link.instance_id.clone(),
+        server_name: "North".into(),
+        member_id: link.member_id.clone(),
+        member_name: "Admin".into(),
+        member_email: "admin@example.com".into(),
+        is_server_admin: true,
+        must_change_password: true,
+        session: true,
+        workspaces: Vec::new(),
+        selected: Default::default(),
+    };
+    s.show(Dialog::AddWorkspace);
+    s.team.connect_mode = super::ConnectMode::ForcePasswordChange;
+    s.team.selection = Some(selection);
+    let mut rt = runtime(s);
+    rt.frame(1. / 60.);
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("team-force-password-otp"))
+    );
+    rt.state.worker.take().unwrap().close();
+}
+
+#[test]
+fn older_accounts_snapshots_are_dropped_and_temp_names_are_unique() {
+    if !isolated_data_dir() {
+        return;
+    }
+    let dir = storage::data_dir().unwrap();
+    let older_generation = super::backend::next_accounts_generation();
+    let newer_generation = super::backend::next_accounts_generation();
+    let account = |email: &str| super::backend::ServerAccount {
+        origin: "https://team.example".into(),
+        instance_id: model::id(),
+        server_name: "Team".into(),
+        member_id: model::id(),
+        member_name: "Mira".into(),
+        member_email: email.into(),
+        is_server_admin: false,
+        must_change_password: false,
+        session: true,
+        announced: Vec::new(),
+    };
+    let newer = account("newer@example.com");
+    let older = account("older@example.com");
+    super::backend::save_accounts_versioned(newer_generation, std::slice::from_ref(&newer))
+        .unwrap();
+    super::backend::save_accounts_versioned(older_generation, std::slice::from_ref(&older))
+        .unwrap();
+    let loaded = super::backend::load_accounts_in(&dir);
+    assert_eq!(loaded, vec![newer]);
+    assert!(!dir.join("servers.json.tmp").exists());
+}

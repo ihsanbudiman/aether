@@ -14,7 +14,8 @@ interface Props {
 export function AuthPage({ session, notice, blocked, onSuccess, onExpired }: Props) {
   const isSetup = session.setup_required;
   const [serverName, setServerName] = useState(session.server_name || "Aether");
-  const [username, setUsername] = useState(isSetup ? "admin" : "");
+  const [email, setEmail] = useState("");
+  const [displayName, setDisplayName] = useState("");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [mfaStep, setMfaStep] = useState(false);
@@ -27,9 +28,9 @@ export function AuthPage({ session, notice, blocked, onSuccess, onExpired }: Pro
     event.preventDefault();
     if (blocked || busy) return;
 
-    const trimmedUser = username.trim();
+    const trimmedUser = email.trim();
     if (!trimmedUser) {
-      setError("Enter a username.");
+      setError(isSetup ? "Enter an admin email address." : "Enter your email or username.");
       return;
     }
     if (isSetup) {
@@ -48,7 +49,12 @@ export function AuthPage({ session, notice, blocked, onSuccess, onExpired }: Pro
     setError("");
     try {
       if (isSetup) {
-        await api.setup(session.csrf, trimmedUser, password, serverName);
+        await api.setup(session.csrf, {
+          email: trimmedUser,
+          name: displayName.trim() || undefined,
+          password,
+          server_name: serverName,
+        });
         await onSuccess("Admin account created.");
       } else {
         const res = await api.login(
@@ -112,7 +118,7 @@ export function AuthPage({ session, notice, blocked, onSuccess, onExpired }: Pro
                 ? useRecovery
                   ? "Enter one of your saved recovery codes to sign in."
                   : "Enter the 6-digit code from your authenticator app."
-                : "Sign in to manage workspaces, members, API keys, and server settings."}
+                : "Use your Aether account email or your existing admin username."}
           </p>
         </div>
 
@@ -135,19 +141,34 @@ export function AuthPage({ session, notice, blocked, onSuccess, onExpired }: Pro
                 )}
 
                 <label className="field">
-                  <span className="field-label">Username</span>
+                  <span className="field-label">{isSetup ? "Admin email" : "Email or username"}</span>
                   <input
-                    name="username"
-                    type="text"
+                    name="email"
+                    type={isSetup ? "email" : "text"}
                     required
-                    autoComplete="username"
+                    autoComplete={isSetup ? "email" : "username"}
                     autoCapitalize="none"
                     autoFocus={!isSetup}
-                    value={username}
-                    onChange={event => setUsername(event.target.value)}
-                    placeholder="admin"
+                    value={email}
+                    onChange={event => setEmail(event.target.value)}
+                    placeholder={isSetup ? "admin@example.com" : "name@example.com"}
                   />
                 </label>
+
+                {isSetup && (
+                  <label className="field">
+                    <span className="field-label">Display name (optional)</span>
+                    <input
+                      name="name"
+                      type="text"
+                      autoComplete="name"
+                      maxLength={128}
+                      value={displayName}
+                      onChange={event => setDisplayName(event.target.value)}
+                      placeholder="e.g. Mira Chen"
+                    />
+                  </label>
+                )}
 
                 <div className="field">
                   <label className="field-label" htmlFor="auth-password">
@@ -179,7 +200,7 @@ export function AuthPage({ session, notice, blocked, onSuccess, onExpired }: Pro
               <div className="stack">
                 <div className="mfa-badge">
                   <ShieldCheck size={16} aria-hidden />
-                  <span>Signing in as <strong>{username.trim()}</strong></span>
+                  <span>Signing in as <strong>{email.trim()}</strong></span>
                 </div>
                 {useRecovery ? (
                   <label className="field">

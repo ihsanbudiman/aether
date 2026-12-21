@@ -1917,8 +1917,16 @@ pub fn curl(r: &crate::Request) -> String {
             parts.push("-H".into());
             parts.push(shell_quote(&format!("Content-Type: {ct}")));
         }
+        let body = if c.body_kind == crate::Body::Json {
+            let Ok(text) = crate::json_body::strip_comments(&c.body) else {
+                return "# Cannot export cURL. Close the JSON block comment.".into();
+            };
+            text
+        } else {
+            std::borrow::Cow::Borrowed(c.body.as_str())
+        };
         parts.push("--data-raw".into());
-        parts.push(shell_quote(&c.body));
+        parts.push(shell_quote(&body));
     }
     parts.join(" ")
 }
@@ -2439,6 +2447,30 @@ mod tests {
         assert!(b.headers.iter().any(|h| h.key == "X-Old" && !h.enabled));
         assert!(b.url.contains("limit=10"), "url: {}", b.url);
         assert!(!b.url.contains("debug="), "url: {}", b.url);
+    }
+
+    #[test]
+    fn postman_retains_json_comments_while_curl_sends_only_active_members() {
+        let mut request = Request {
+            method: "POST".into(),
+            body_kind: Body::Json,
+            body: "{\n  \"keep\": \"{{name}}\",\n  // \"skip\": \"{{other}}\"\n}".into(),
+            ..Default::default()
+        };
+        request.set_url("https://example.test/items".into());
+        let collection = postman(std::slice::from_ref(&request));
+        let imported = parse(&collection).unwrap();
+        assert_eq!(imported.requests[0].body_kind, Body::Json);
+        assert_eq!(imported.requests[0].body, request.body);
+        let command = curl(&request);
+        assert!(!command.contains("skip"));
+        let body = &parse(&command).unwrap().requests[0].body;
+        assert_eq!(
+            serde_json::from_str::<Value>(body).unwrap(),
+            json!({"keep": "{{name}}"})
+        );
+        request.body.push_str(" /* unclosed");
+        assert!(curl(&request).starts_with("# Cannot export cURL"));
     }
 
     #[test]
