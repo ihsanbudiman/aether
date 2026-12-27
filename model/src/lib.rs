@@ -853,6 +853,22 @@ pub mod interchange;
 mod tests {
     use super::*;
     #[test]
+    fn proxy_accepts_only_origin_without_credentials() {
+        let proxy = |value: &str| {
+            let mut options = RequestOptions::default();
+            options.proxy = value.into();
+            options.valid_proxy()
+        };
+        assert!(proxy(""));
+        assert!(proxy("http://127.0.0.1:8080"));
+        assert!(proxy("https://proxy.example.test"));
+        assert!(!proxy("ftp://proxy.example.test"));
+        assert!(!proxy("http://user:pass@proxy.example.test"));
+        assert!(!proxy("http://proxy.example.test/path"));
+        assert!(!proxy("http://proxy.example.test?x=1"));
+        assert!(!proxy("http://proxy.example.test#frag"));
+    }
+    #[test]
     fn untouched_query_segments_survive_edits() {
         let mut r = Request::default();
         r.set_url("https://example.test/a?q=a%20b&q=a+b&empty=&flag&encoded=%2f#part".into());
