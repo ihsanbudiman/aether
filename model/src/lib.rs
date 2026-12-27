@@ -986,4 +986,16 @@ mod tests {
         r.omit_unsafe();
         assert_eq!(r.parts.len(), 3);
     }
+
+    #[test]
+    fn url_expansion_encodes_query_values_but_not_path_or_fragment() {
+        let vars = BTreeMap::from([
+            ("id".to_string(), "42".to_string()),
+            ("q".to_string(), "a b&c=d".to_string()),
+        ]);
+        assert_eq!(
+            expand_url("https://example.test/items/{{id}}?q={{q}}&flag#part", &vars).unwrap(),
+            "https://example.test/items/42?q=a+b%26c%3Dd&flag#part"
+        );
+    }
 }
