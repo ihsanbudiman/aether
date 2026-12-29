@@ -82,4 +82,6 @@ To check formatting, run Clippy and test the app and CLI, use Bash and Python 3:
 scripts/test.sh
 ```
 
+Add `--ui` or `--keyring` to include the optional desktop UI and Secret Service suites.
+
 [More tests and packaging](docs/guide.md#build-and-test) · [Contributor guide](AGENTS.md) · [Features and limits](docs/implementation.md)
